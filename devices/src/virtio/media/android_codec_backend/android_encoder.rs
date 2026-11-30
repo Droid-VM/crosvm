@@ -816,7 +816,12 @@ fn describe(info: &CodecInfo, fourcc: PixelFormat, mime: &str) -> (CodedFormat, 
             profiles.insert(0, preferred);
         }
     }
-    let qp = has_feature(info, FEATURE_QP_BOUNDS).then_some(QP_RANGE);
+    // Some vendor images omit qp-bounds even though their per-picture-type
+    // MediaFormat keys work. Allow the launcher to name codecs whose output
+    // bitstreams it has verified on this host.
+    let verified_qp_bounds = std::env::var("CROSVM_MEDIA_QP_BOUNDS_CODECS")
+        .is_ok_and(|names| names.split(',').any(|name| name.trim() == info.name));
+    let qp = (has_feature(info, FEATURE_QP_BOUNDS) || verified_qp_bounds).then_some(QP_RANGE);
 
     let format = CodedFormat {
         fourcc,
