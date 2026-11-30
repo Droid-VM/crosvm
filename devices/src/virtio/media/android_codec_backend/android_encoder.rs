@@ -1849,10 +1849,14 @@ impl VideoEncoderBackendSession for MediaCodecEncoderSession {
         if chosen.qp_bounds {
             if let Some((lo, hi)) = config.qp {
                 if lo > QP_RANGE.min {
-                    format.set_i32(keys::VIDEO_QP_MIN, lo);
+                    for key in keys::VIDEO_QP_MIN_BY_TYPE {
+                        format.set_i32(key, lo);
+                    }
                 }
                 if hi < QP_RANGE.max {
-                    format.set_i32(keys::VIDEO_QP_MAX, hi);
+                    for key in keys::VIDEO_QP_MAX_BY_TYPE {
+                        format.set_i32(key, hi);
+                    }
                 }
             }
         }
