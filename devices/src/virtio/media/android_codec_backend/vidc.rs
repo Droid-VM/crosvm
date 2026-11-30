@@ -69,8 +69,28 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 /// none. msm_vidc does not wake a poller for every buffer it finishes (vidcprobe -d -L, an access
 /// unit at a time: 236 fps at 720p with a 100 ms poll, 1400 with 1 ms; its encoder wakes none at
 /// all, `vidc_enc`), so while it works it is asked.
-const POLL_BUSY_MS: i32 = 1;
+///
+/// 2026-11-27: the busy wait is 200 us, not 1 ms. A client that decodes one access unit at a time
+/// (the Windows guest's DXVA driver: send, wait for the picture, send the next) pays the wait once
+/// per picture, and with the driver asked to hurry ([`VIDC_CID_OPERATING_RATE`]) a 1080p picture
+/// is 1.4 ms of decoding: measured on an SM8850 with tools/vidcprobe, one unit at a time, 369
+/// pictures a second with a 1 ms wait, 508 with 250 us, 577 with 100 us.
+const POLL_BUSY_US: i64 = 200;
 const POLL_IDLE_MS: i32 = 100;
+
+/// msm_vidc's own controls (its private class, `V4L2_CID_MPEG_VIDC_BASE`; names and ranges as
+/// `VIDIOC_QUERY_EXT_CTRL` lists them on an SM8850, 6.12).
+///
+/// A V4L2 client gets the driver's defaults -- an operating rate of 30 fps, no low-latency mode --
+/// where MediaCodec, which this backend stands in for, is asked to decode as fast as it can
+/// (`android.rs`, priority 0 at the highest operating rate). With the defaults a 1080p H.264
+/// picture came back 3.9 ms after its access unit and a 2160p one after 6.1 ms; with the two
+/// controls below 1.4 ms and 4.0 ms (same tool, same phone) -- quicker than the MediaCodec path,
+/// which the defaults were not.
+const VIDC_CID_LOWLATENCY_MODE: u32 = 0x0099_2003;
+/// Frames per second in Q16; the driver clocks itself for this rate.
+const VIDC_CID_OPERATING_RATE: u32 = 0x0099_2006;
+const VIDC_OPERATING_RATE_MAX: i32 = 0x7fff_0000;
 
 const fn fourcc(code: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*code)
@@ -312,6 +332,24 @@ impl Stream {
                     .map_err(|e| format!("S_CTRL(display delay {:#x}): errno {}", id, e))?;
             }
         }
+        // As fast as it can, as MediaCodec is asked; and for a client that takes each picture
+        // as soon as it is decoded, without the frames the driver would otherwise hold to
+        // batch its work. Best effort: a driver that has neither control decodes all the same.
+        let mut hurry = vec![(VIDC_CID_OPERATING_RATE, VIDC_OPERATING_RATE_MAX, "operating rate")];
+        if display_delay.is_some() {
+            hurry.push((VIDC_CID_LOWLATENCY_MODE, 1, "low-latency mode"));
+        }
+        for (control_id, value, what) in hurry {
+            let mut control: bindings::v4l2_control = zeroed();
+            control.id = control_id;
+            control.value = value;
+            if let Err(e) = xioctl(fd, VIDIOC_S_CTRL, &mut control) {
+                info!(
+                    "decoder session {}: msm_vidc did not take the {} control ({:#x}): errno {}",
+                    id, what, control_id, e
+                );
+            }
+        }
         // SAFETY: as above.
         let sizeimage = unsafe { format.fmt.pix_mp.plane_fmt[0].sizeimage } as usize;
         let bitstream_len = (sizeimage.max(1 << 20) + 4095) & !4095;
@@ -392,8 +430,17 @@ impl Stream {
                 },
             ];
             let busy = self.bitstream.iter().any(|b| !b.free);
-            // SAFETY: two live pollfds.
-            unsafe { libc::poll(fds.as_mut_ptr(), 2, if busy { POLL_BUSY_MS } else { POLL_IDLE_MS }) };
+            if busy {
+                let wait = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: (POLL_BUSY_US * 1000) as _,
+                };
+                // SAFETY: two live pollfds, a live timespec, no signal mask.
+                unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &wait, std::ptr::null()) };
+            } else {
+                // SAFETY: two live pollfds.
+                unsafe { libc::poll(fds.as_mut_ptr(), 2, POLL_IDLE_MS) };
+            }
             let mut count = 0u64;
             // SAFETY: draining 8 bytes from our non-blocking eventfd.
             unsafe { libc::read(self.wake.as_raw_fd(), &mut count as *mut u64 as *mut _, 8) };

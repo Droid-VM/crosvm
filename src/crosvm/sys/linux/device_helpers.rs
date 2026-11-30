@@ -1576,13 +1576,34 @@ fn create_unprivileged_virtio_media_device(
     // work out for itself, that this VM's memory is not the host's to address, is carried across.
     // Same rule `base_features` applies to every in-process device, and the same one the snd
     // helper is told.
+    // A decoder that may decode direct hands the SoC's driver guest buffers as udmabufs, and
+    // Qualcomm's takes those only dressed as its own (`enable_udmabuf_msm_prime`). Where that
+    // cannot be had the direct driver must not be tried at all: it refuses the first buffer and
+    // keeps the guest pages it was given pinned for good, so the device is MediaCodec's alone.
+    let mut decoder_backend = config.decoder_backend();
+    let direct = if decoder_backend.may_be_direct() && config.kind == MediaDeviceKind::Decoder {
+        raise_udmabuf_list_limit(16384);
+        if enable_udmabuf_msm_prime() {
+            true
+        } else {
+            warn!(
+                "media helper: backend={} asked for, but this host cannot hand guest buffers to a \
+                 direct decoder; the decoder is MediaCodec's",
+                decoder_backend.as_str()
+            );
+            decoder_backend = devices::virtio::media::DecoderBackendKind::Mediacodec;
+            false
+        }
+    } else {
+        false
+    };
     let params = MediaBackendParams {
         kind: config.kind,
         card: config.card.clone(),
         camera_id: config.camera_id.clone(),
         role: config.role.clone(),
         allow_sw: config.allow_sw,
-        decoder_backend: config.decoder_backend(),
+        decoder_backend,
         pool_gpa,
         access_windows: host_accessible_windows(mem, protection_type.isolates_memory())
             .into_iter()
@@ -1615,12 +1636,9 @@ fn create_unprivileged_virtio_media_device(
     // (`enable_udmabuf_msm_prime`), which only root may switch on.
     // An encoder that may be direct needs only the group (msm_vidc's /dev/video33): it copies
     // frames into dma-heap buffers of its own, no guest memory reaches the driver.
-    let direct = config.decoder_backend().may_be_direct() && config.kind == MediaDeviceKind::Decoder;
     let direct_encoder =
         config.decoder_backend().may_be_direct() && config.kind == MediaDeviceKind::Encoder;
     let supp_gids = if direct {
-        raise_udmabuf_list_limit(16384);
-        enable_udmabuf_msm_prime();
         vec![AID_CAMERA]
     } else if direct_encoder {
         vec![AID_CAMERA]
@@ -1751,7 +1769,12 @@ fn raise_udmabuf_list_limit(wanted: u32) {
 /// found, which may switch it off under a running direct decoder; its next sessions then fail as
 /// before this switch existed. Without the switch (an older module, a host with no mem_buf) the
 /// guest buffers stay plain and a Qualcomm direct driver refuses them.
-fn enable_udmabuf_msm_prime() {
+///
+/// Returns whether guest buffers will be dressed. `false` where the module, the switch or -- on a
+/// module that says so (`msm_prime_ready`) -- a mem_buf interface it knows is missing: Qualcomm
+/// changed that interface between kernels (a 6.12 phone has no `mem_buf_vmperm_release`), and a
+/// module that cannot use it exports plain buffers whatever the switch says.
+fn enable_udmabuf_msm_prime() -> bool {
     let path = std::fs::read_dir("/sys/module").ok().and_then(|dir| {
         dir.flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("udmabuf_gki_"))
@@ -1759,16 +1782,33 @@ fn enable_udmabuf_msm_prime() {
             .find(|p| p.exists())
     });
     let Some(path) = path else {
-        warn!("udmabuf msm_prime unavailable: a Qualcomm direct decoder will refuse guest buffers");
-        return;
+        warn!("udmabuf msm_prime unavailable: a Qualcomm direct decoder would refuse guest buffers");
+        return false;
     };
+    let ready = path.with_file_name("msm_prime_ready");
+    if let Ok(text) = std::fs::read_to_string(&ready) {
+        if !matches!(text.trim(), "Y" | "1") {
+            warn!(
+                "{} says the udmabuf module cannot export mem_buf buffers on this kernel: a \
+                 Qualcomm direct decoder would refuse guest buffers",
+                ready.display()
+            );
+            return false;
+        }
+    }
     let previous = std::fs::read_to_string(&path).unwrap_or_default();
     if matches!(previous.trim(), "Y" | "1") {
-        return;
+        return true;
     }
     match std::fs::write(&path, "1") {
-        Ok(()) => info!("{} enabled (was {}), for a direct decoder", path.display(), previous.trim()),
-        Err(e) => warn!("cannot enable {}: {}", path.display(), e),
+        Ok(()) => {
+            info!("{} enabled (was {}), for a direct decoder", path.display(), previous.trim());
+            true
+        }
+        Err(e) => {
+            warn!("cannot enable {}: {}", path.display(), e);
+            false
+        }
     }
 }
 
