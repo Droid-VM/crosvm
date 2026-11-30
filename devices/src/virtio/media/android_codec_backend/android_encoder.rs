@@ -907,6 +907,7 @@ enum PendingInput {
     /// an already-acked frame (D48's decoder staging, mirrored on the input queue; D78).
     Staged {
         data: Vec<u8>,
+        mark_ltr: Option<u32>,
         timestamp: bindings::timeval,
     },
     /// A guest `OUTPUT` frame held lent, un-acked: the staging budget ([`INPUT_STAGE_BYTES`]) was
@@ -1270,7 +1271,7 @@ impl MediaCodecEncoderSession {
             let head = match self.pending.front() {
                 None => break,
                 Some(PendingInput::Eos) => Head::Eos,
-                Some(PendingInput::Staged { data, timestamp }) => Head::Staged {
+                Some(PendingInput::Staged { data, timestamp, .. }) => Head::Staged {
                     src: data.as_ptr(),
                     src_len: data.len(),
                     pts: pts_from(*timestamp),
@@ -1282,6 +1283,21 @@ impl MediaCodecEncoderSession {
                     index: buffer.index,
                 },
             };
+            let mark = match self.pending.front() {
+                Some(PendingInput::Staged { mark_ltr, .. }) => *mark_ltr,
+                Some(PendingInput::Lent(buffer)) => buffer.mark_ltr,
+                _ => None,
+            };
+            if let Some(slot) = mark {
+                let result = MediaFormat::new().and_then(|mut params| {
+                    params.set_i32(c"vendor.qti-ext-enc-ltr.mark-frame", slot as i32);
+                    codec.set_parameters(&params)
+                });
+                if let Err(e) = result {
+                    self.fail(format!("cannot mark input frame as LTR {slot}: {e}"));
+                    break;
+                }
+            }
             match head {
                 Head::Eos => match codec.queue_eos(index, 0) {
                     Ok(()) => {
@@ -2107,6 +2123,7 @@ impl VideoEncoderBackendSession for MediaCodecEncoderSession {
             self.pending.push_back(PendingInput::Staged {
                 data,
                 timestamp: buffer.timestamp,
+                mark_ltr: buffer.mark_ltr,
             });
             self.events
                 .push(EncoderEvent::InputBufferDone(buffer.index));
