@@ -838,6 +838,13 @@ fn describe(info: &CodecInfo, fourcc: PixelFormat, mime: &str) -> (CodedFormat, 
         profiles,
         levels: levels.clone(),
         qp,
+        max_ltr_count: if info.name == "c2.qti.avc.encoder"
+            && std::env::var("CROSVM_MEDIA_QTI_AVC_LTR").as_deref() == Ok("1")
+        {
+            2
+        } else {
+            0
+        },
     };
     let codec = ChosenEncoder {
         fourcc,
@@ -1826,6 +1833,12 @@ impl VideoEncoderBackendSession for MediaCodecEncoderSession {
         format.set_i32(keys::COLOR_FORMAT, COLOR_FORMAT_YUV420_SEMI_PLANAR);
         format.set_i32(keys::BIT_RATE, config.bitrate.min(i32::MAX as u32) as i32);
         format.set_i32(keys::BITRATE_MODE, bitrate_mode_to_mc(config.bitrate_mode));
+        if config.ltr_count > 0 {
+            if config.bitrate_mode != VideoBitrateMode::ConstantBitrate {
+                return Err(libc::EINVAL);
+            }
+            format.set_i32(c"vendor.qti-ext-enc-ltr-count.num-ltr-frames", config.ltr_count as i32);
+        }
         set_number(&mut format, keys::FRAME_RATE, fps);
         set_number(
             &mut format,
