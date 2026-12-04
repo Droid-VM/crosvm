@@ -50,9 +50,11 @@ use std::time::Instant;
 
 use base::info;
 use base::warn;
+use vm_memory::udmabuf::UdmabufDriver;
 use virtio_media::devices::video_encoder::EncoderConfig;
 use virtio_media::devices::video_encoder::EncoderEvent;
 use virtio_media::devices::video_encoder::EncoderSink;
+use virtio_media::devices::video_encoder::FdSlice;
 use virtio_media::devices::video_encoder::FrameKind;
 use virtio_media::devices::video_encoder::InputBuffer;
 use virtio_media::devices::video_encoder::OutputBuffer;
@@ -63,6 +65,7 @@ use virtio_media::v4l2r::controls::codec::VideoBitrateMode;
 use virtio_media::v4l2r::controls::codec::VideoHeaderMode;
 
 use super::direct_enc::DirectEncoderDriver;
+use crate::virtio::media::guest_buf::open_udmabuf;
 use super::vidc::errno;
 use super::vidc::ioc;
 use super::vidc::vidioc;
@@ -173,6 +176,9 @@ fn headers_end(bytes: &[u8], hevc: bool) -> Option<usize> {
 enum Command {
     /// A raw frame, already in the visible size, tightly packed.
     Frame(Vec<u8>, bindings::timeval),
+    /// A raw frame by reference: a dma-buf over the guest's own `OUTPUT` buffer `index`, already
+    /// in the driver's layout. Acknowledged (`InputBufferDone`) only once the driver gives it back.
+    FrameRef(u32, OwnedFd, usize, bindings::timeval),
     Capture(OutputBuffer),
     Control(u32, i32),
     /// Encode what is staged and give it to the `CAPTURE` buffers lent, bounded; then answer.
@@ -180,6 +186,13 @@ enum Command {
     Flush(mpsc::Sender<()>),
     Drain,
     Stop,
+}
+
+/// A frame waiting for the driver: copied out of the guest, or the guest's buffer itself.
+enum Staged {
+    Copy(Vec<u8>),
+    /// The guest's `OUTPUT` buffer index, a dma-buf over it and that dma-buf's length.
+    Ref(u32, OwnedFd, usize),
 }
 
 /// What the worker and the session share: the events for the device, and how many raw frames
@@ -206,6 +219,9 @@ struct Encoder {
     shared: Arc<Mutex<Shared>>,
     sink: EncoderSink,
     raw: Vec<HeapBuffer>,
+    /// By raw buffer index: the guest `OUTPUT` buffer queued there by reference and the dma-buf
+    /// over it, held until the driver gives the index back.
+    lent: Vec<Option<(u32, OwnedFd)>>,
     /// The driver's bitstream buffers; `free` here means with us, not with the driver.
     bits: Vec<HeapBuffer>,
     width: usize,
@@ -213,7 +229,7 @@ struct Encoder {
     stride: usize,
     scanlines: usize,
     raw_size: usize,
-    staged: VecDeque<(Vec<u8>, bindings::timeval)>,
+    staged: VecDeque<(Staged, bindings::timeval)>,
     guest_capture: VecDeque<OutputBuffer>,
     coded: VecDeque<Coded>,
     timestamps: HashMap<i64, bindings::timeval>,
@@ -493,6 +509,7 @@ impl Encoder {
             wake,
             shared,
             sink,
+            lent: (0..raw_buffers.len()).map(|_| None).collect(),
             raw: raw_buffers,
             bits,
             width: width as usize,
@@ -577,7 +594,10 @@ impl Encoder {
 
     fn command(&mut self, command: Command) -> Result<(), String> {
         match command {
-            Command::Frame(bytes, timestamp) => self.staged.push_back((bytes, timestamp)),
+            Command::Frame(bytes, timestamp) => self.staged.push_back((Staged::Copy(bytes), timestamp)),
+            Command::FrameRef(index, fd, len, timestamp) => {
+                self.staged.push_back((Staged::Ref(index, fd, len), timestamp))
+            }
             Command::Capture(buffer) => self.guest_capture.push_back(buffer),
             Command::Control(cid, value) => {
                 if let Err(e) = set_control(self.fd(), cid, value) {
@@ -592,6 +612,9 @@ impl Encoder {
                     .map_err(|e| format!("STREAMOFF(OUTPUT): errno {}", e))?;
                 for buffer in &mut self.raw {
                     buffer.free = true;
+                }
+                for lent in &mut self.lent {
+                    *lent = None;
                 }
                 self.staged.clear();
                 self.shared.lock().unwrap().staged = 0;
@@ -649,6 +672,9 @@ impl Encoder {
                     if let Some(slot) = self.raw.get_mut(buffer.index as usize) {
                         slot.free = true;
                     }
+                    if let Some((guest, _fd)) = self.lent.get_mut(buffer.index as usize).and_then(Option::take) {
+                        self.emit(EncoderEvent::InputBufferDone(guest));
+                    }
                 }
                 Err(libc::EAGAIN) | Err(libc::EPIPE) => return Ok(()),
                 Err(e) => return Err(format!("DQBUF(OUTPUT): errno {}", e)),
@@ -660,25 +686,43 @@ impl Encoder {
     fn feed(&mut self) -> Result<(), String> {
         let mut fed = false;
         while !self.staged.is_empty() && self.coded.len() < CODED_MAX {
-            let Some(index) = self.raw.iter().position(|b| b.free) else {
+            // A frame by reference goes in at its guest index (the driver keeps its mapping of a
+            // dma-buf by index, so the same guest buffer maps once); a copied one at any free one.
+            let index = match &self.staged[0].0 {
+                Staged::Copy(_) => self.raw.iter().position(|b| b.free),
+                Staged::Ref(guest, ..) => Some(*guest as usize).filter(|&i| self.raw.get(i).is_some_and(|b| b.free)),
+            };
+            let Some(index) = index else {
                 break;
             };
             let (frame, timestamp) = self.staged.pop_front().unwrap();
             let (w, h, stride) = (self.width, self.height, self.stride);
             let slot = &mut self.raw[index];
-            cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_WRITE);
-            // SAFETY: the mapping is `slot.len` >= `raw_size` bytes, which holds `scanlines` rows
-            // of `stride` luma and half as many of chroma; the source is `w * h * 3 / 2` bytes.
-            unsafe {
-                for y in 0..h {
-                    std::ptr::copy_nonoverlapping(frame.as_ptr().add(y * w), slot.map.add(y * stride), w);
+            let (queue_fd, queue_len) = match frame {
+                Staged::Copy(frame) => {
+                    cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_WRITE);
+                    // SAFETY: the mapping is `slot.len` >= `raw_size` bytes, which holds
+                    // `scanlines` rows of `stride` luma and half as many of chroma; the source is
+                    // `w * h * 3 / 2` bytes.
+                    unsafe {
+                        for y in 0..h {
+                            std::ptr::copy_nonoverlapping(frame.as_ptr().add(y * w), slot.map.add(y * stride), w);
+                        }
+                        let chroma = slot.map.add(self.scanlines * stride);
+                        for y in 0..h / 2 {
+                            std::ptr::copy_nonoverlapping(frame.as_ptr().add(w * h + y * w), chroma.add(y * stride), w);
+                        }
+                    }
+                    cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END);
+                    (slot.fd.as_raw_fd(), slot.len)
                 }
-                let chroma = slot.map.add(self.scanlines * stride);
-                for y in 0..h / 2 {
-                    std::ptr::copy_nonoverlapping(frame.as_ptr().add(w * h + y * w), chroma.add(y * stride), w);
+                Staged::Ref(guest, fd, len) => {
+                    let raw_fd = fd.as_raw_fd();
+                    self.lent[index] = Some((guest, fd));
+                    (raw_fd, len)
                 }
-            }
-            cpu_access(slot.fd.as_raw_fd(), DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END);
+            };
+            let slot = &mut self.raw[index];
             let us = self.next_frame * self.step_us;
             self.next_frame += 1;
             self.timestamps.insert(us, timestamp);
@@ -688,8 +732,8 @@ impl Encoder {
             }
             let mut plane: bindings::v4l2_plane = zeroed();
             plane.bytesused = self.raw_size as u32;
-            plane.length = slot.len as u32;
-            plane.m.fd = slot.fd.as_raw_fd();
+            plane.length = queue_len as u32;
+            plane.m.fd = queue_fd;
             let mut buffer: bindings::v4l2_buffer = zeroed();
             buffer.index = index as u32;
             buffer.type_ = OUTPUT_MPLANE;
@@ -698,8 +742,13 @@ impl Encoder {
             buffer.length = 1;
             buffer.timestamp.tv_sec = (us / 1_000_000) as _;
             buffer.timestamp.tv_usec = (us % 1_000_000) as _;
-            xioctl(self.dev.as_raw_fd(), VIDIOC_QBUF, &mut buffer)
-                .map_err(|e| format!("QBUF(OUTPUT) frame {}: errno {}", self.frames_in, e))?;
+            if let Err(e) = xioctl(self.dev.as_raw_fd(), VIDIOC_QBUF, &mut buffer) {
+                // Not the driver's: a frame lent by reference goes back to the guest unencoded.
+                if let Some((guest, _fd)) = self.lent[index].take() {
+                    self.emit(EncoderEvent::InputBufferDone(guest));
+                }
+                return Err(format!("QBUF(OUTPUT) frame {}: errno {}", self.frames_in, e));
+            }
             slot.free = false;
             self.frames_in += 1;
             self.progress = Instant::now();
@@ -891,6 +940,13 @@ struct VidcEncSession {
     drain_deferred: bool,
     coded_size: (usize, usize),
     visible: (usize, usize, usize, usize),
+    /// The driver's raw layout: row stride, rows before chroma, and bytes per frame.
+    layout: (usize, usize, usize),
+    /// Whether frames go to the driver by reference: decided on the first frame, `None` before.
+    by_ref: Option<Option<UdmabufDriver>>,
+    /// The dma-buf over each guest `OUTPUT` buffer, by index, with the slice it was built over:
+    /// built on the buffer's first frame, rebuilt if the buffer moved.
+    dmabufs: HashMap<u32, (FdSlice, OwnedFd)>,
 }
 
 impl VidcEncSession {
@@ -921,7 +977,7 @@ impl VidcEncSession {
             .spawn(move || {
                 match Encoder::open(id, &worker_config, worker_wake, worker_shared, worker_sink) {
                     Ok(encoder) => {
-                        let _ = opened.send(Ok(()));
+                        let _ = opened.send(Ok((encoder.stride, encoder.scanlines, encoder.raw_size)));
                         encoder.run(receiver);
                     }
                     Err(e) => {
@@ -931,7 +987,7 @@ impl VidcEncSession {
             })
             .map_err(|e| format!("cannot start the vidc thread: {}", e))?;
         match open_result.recv_timeout(ANSWER_TIMEOUT) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(layout)) => Ok(Self {
                 id,
                 commands,
                 wake,
@@ -942,6 +998,9 @@ impl VidcEncSession {
                 drain_deferred: false,
                 coded_size: (cw, ch),
                 visible: (left, top, w, h),
+                layout,
+                by_ref: None,
+                dmabufs: HashMap::new(),
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -969,11 +1028,103 @@ impl VidcEncSession {
         wait.recv_timeout(timeout).map_err(|_| libc::EIO)
     }
 
-    /// Copy a lent frame's visible part out, tightly packed, hand it to the worker and give the
-    /// guest its buffer back.
+    /// Whether the guest's frames can go to the driver as they lie: a host (`MMAP`) buffer
+    /// laid out the way the driver wants its own, and udmabuf to wrap it with.
+    fn decide_by_ref(&self, buffer: &InputBuffer) -> Option<UdmabufDriver> {
+        let (cw, ch) = self.coded_size;
+        let (left, top, ..) = self.visible;
+        let (stride, scanlines, raw_size) = self.layout;
+        let why = if buffer.backing.is_none() {
+            "the guest buffers are not host memory"
+        } else if (cw, ch) != (stride, scanlines) || (left, top) != (0, 0) {
+            "the guest layout is not the driver's"
+        } else if buffer.backing.is_some_and(|b| (b.len as usize) < raw_size) {
+            "the guest buffers are smaller than the driver's"
+        } else if buffer.index >= RAW_BUFFERS {
+            "the guest has more buffers than the driver"
+        } else {
+            match open_udmabuf() {
+                Ok(driver) => {
+                    info!(
+                        "encoder session {}: raw frames by reference ({}x{}, {} bytes)",
+                        self.id, stride, scanlines, raw_size
+                    );
+                    return Some(driver);
+                }
+                Err(e) => {
+                    info!("encoder session {}: raw frames copied: udmabuf: {}", self.id, e);
+                    return None;
+                }
+            }
+        };
+        info!(
+            "encoder session {}: raw frames copied: {} (coded {}x{} at {},{}; driver {}x{}, {} bytes)",
+            self.id, why, cw, ch, left, top, stride, scanlines, raw_size
+        );
+        None
+    }
+
+    /// A dma-buf over the guest buffer `buffer` lies in, dup'd for the worker to hold while the
+    /// driver reads it. `None` when the buffer cannot be wrapped: the caller copies it instead.
+    fn dmabuf_of(&mut self, buffer: &InputBuffer) -> Option<(OwnedFd, usize)> {
+        let driver = self.by_ref.as_ref()?.as_ref()?;
+        let slice = buffer.backing?;
+        if buffer.index >= RAW_BUFFERS {
+            return None;
+        }
+        let page = base::pagesize() as u64;
+        let len = (self.layout.2 as u64).div_ceil(page) * page;
+        let cached = self
+            .dmabufs
+            .get(&buffer.index)
+            .filter(|(at, _)| at.offset == slice.offset && at.len == slice.len && at.fd == slice.fd);
+        if cached.is_none() {
+            // The rounding up must stay inside the file.
+            // SAFETY: fstat writes the struct it is given.
+            let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
+            let size = if unsafe { libc::fstat64(slice.fd, &mut st) } == 0 { st.st_size as u64 } else { 0 };
+            if slice.offset % page != 0 || slice.offset + len > size {
+                warn!(
+                    "encoder session {}: raw frame {} at {:#x}+{:#x} of a {:#x} file cannot be wrapped",
+                    self.id, buffer.index, slice.offset, len, size
+                );
+                return None;
+            }
+            match driver.create_udmabuf_from_fd(slice.fd, slice.offset, len) {
+                Ok(fd) => {
+                    let fd = OwnedFd::from(fd);
+                    self.dmabufs.insert(buffer.index, (slice, fd));
+                }
+                Err(e) => {
+                    warn!("encoder session {}: udmabuf of raw frame {}: {}", self.id, buffer.index, e);
+                    return None;
+                }
+            }
+        }
+        let (_, fd) = self.dmabufs.get(&buffer.index)?;
+        Some((fd.try_clone().ok()?, len as usize))
+    }
+
+    /// Hand a lent frame to the worker: by reference when it can be, acknowledged once the driver
+    /// is done with it; else its visible part copied out, tightly packed, and the guest given its
+    /// buffer back at once.
     fn stage(&mut self, buffer: InputBuffer) -> IoctlResult<()> {
         let (cw, ch) = self.coded_size;
         let (left, top, w, h) = self.visible;
+        if self.by_ref.is_none() {
+            self.by_ref = Some(self.decide_by_ref(&buffer));
+        }
+        if matches!(self.by_ref, Some(Some(_))) {
+            if let Some((fd, len)) = self.dmabuf_of(&buffer) {
+                self.shared.lock().unwrap().staged += 1;
+                self.send(Command::FrameRef(buffer.index, fd, len, buffer.timestamp))?;
+                return Ok(());
+            }
+            // Said why once: copied from here on.
+            info!("encoder session {}: raw frames copied from frame {} on", self.id, buffer.index);
+            self.by_ref = Some(None);
+            self.dmabufs.clear();
+        }
         if buffer.len < cw * ch * 3 / 2 {
             warn!(
                 "encoder session {}: raw frame {} of {} bytes, {}x{} NV12 is {}",

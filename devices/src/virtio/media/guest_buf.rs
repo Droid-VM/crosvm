@@ -526,7 +526,7 @@ pub fn hand_udmabuf(file: std::fs::File) {
 }
 
 /// The udmabuf driver: over the handed node if there is one, else `/dev/udmabuf` opened now.
-fn open_udmabuf() -> Result<UdmabufDriver, UdmabufError> {
+pub fn open_udmabuf() -> Result<UdmabufDriver, UdmabufError> {
     match HANDED_UDMABUF.get() {
         Some(file) => Ok(UdmabufDriver::from_file(
             file.try_clone().map_err(UdmabufError::DriverOpenFailed)?,
