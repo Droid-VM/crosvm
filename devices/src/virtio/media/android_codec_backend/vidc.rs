@@ -72,6 +72,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_BUSY_MS: i32 = 1;
 const POLL_IDLE_MS: i32 = 100;
 
+/// msm_vidc low-latency mode control (`V4L2_CID_MPEG_VIDC_BASE`).
+pub(super) const VIDC_CID_LOWLATENCY_MODE: u32 = 0x0099_2003;
 const fn fourcc(code: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*code)
 }
