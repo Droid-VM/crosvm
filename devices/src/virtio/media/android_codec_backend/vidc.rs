@@ -87,7 +87,7 @@ const POLL_IDLE_MS: i32 = 100;
 /// picture came back 3.9 ms after its access unit and a 2160p one after 6.1 ms; with the two
 /// controls below 1.4 ms and 4.0 ms (same tool, same phone) -- quicker than the MediaCodec path,
 /// which the defaults were not.
-const VIDC_CID_LOWLATENCY_MODE: u32 = 0x0099_2003;
+pub(super) const VIDC_CID_LOWLATENCY_MODE: u32 = 0x0099_2003;
 /// Frames per second in Q16; the driver clocks itself for this rate.
 const VIDC_CID_OPERATING_RATE: u32 = 0x0099_2006;
 const VIDC_OPERATING_RATE_MAX: i32 = 0x7fff_0000;
