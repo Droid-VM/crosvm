@@ -125,6 +125,8 @@ struct RingState {
     primed: bool,
     /// Frames the endpoint takes at a time ([`OutputRing::fit_burst`]); 0 until it is known.
     burst: usize,
+    period_frames: usize,
+    buffering: bool,
 }
 
 impl OutputRing {
@@ -137,6 +139,8 @@ impl OutputRing {
                 debt: 0,
                 primed: false,
                 burst: 0,
+                period_frames: capacity / frame_size.max(1) / OUTPUT_RING_PERIODS,
+                buffering: true,
             }),
             space: Condvar::new(),
             lost: AtomicBool::new(false),
@@ -149,6 +153,7 @@ impl OutputRing {
         state.data.clear();
         state.debt = 0;
         state.primed = false;
+        state.buffering = true;
         self.lost.store(false, Ordering::Relaxed);
     }
 
@@ -226,13 +231,22 @@ extern "C" fn output_data_callback(
     let want = num_frames.max(0) as usize * frame_size;
     // SAFETY: AAudio hands over a buffer of num_frames frames in the stream's format.
     let out = unsafe { std::slice::from_raw_parts_mut(audio as *mut u8, want) };
+    if state.burst > state.period_frames {
+        // Keep one callback in reserve. Dropping the next period to repay a
+        // short callback would keep a real-time producer permanently behind.
+        if state.buffering && state.data.len() < want.saturating_mul(2).min(state.capacity) {
+            out.fill(0);
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        }
+        state.buffering = state.data.len() < want;
+    }
     let n = state.data.len().min(want);
     let (a, b) = state.data.as_slices();
     let from_a = a.len().min(n);
     out[..from_a].copy_from_slice(&a[..from_a]);
     out[from_a..n].copy_from_slice(&b[..n - from_a]);
     state.data.drain(..n);
-    if state.primed {
+    if state.primed && state.burst <= state.period_frames {
         state.debt += want - n;
     }
     drop(state);
@@ -993,7 +1007,9 @@ impl AsyncPlaybackBufferStream for AudioStream {
     ) -> Result<AsyncPlaybackBuffer<'a>, BoxError> {
         let buffer_size = self.buffer.len() / self.frame_size;
         let ring = self.buffer_drop.stream.open.ring.clone();
-        if let Some(ring) = ring.filter(|_| self.buffer_drop.stream.connected()) {
+        if let Some(ring) = ring.filter(|ring| {
+            self.buffer_drop.stream.connected() && ring.burst_frames() <= buffer_size
+        }) {
             // The ring paces: its room is what the endpoint has played. A schedule of its own
             // here would only fall behind at every stall of this thread and, re-anchoring, leave
             // that much more of the guest's audio queued behind it for good -- the sound drifting
@@ -1008,6 +1024,8 @@ impl AsyncPlaybackBufferStream for AudioStream {
                 ex.delay(wait).await?;
             }
         } else {
+            // A deep-buffer callback consumes several guest periods at once. Space the
+            // completions so a cyclic WaveRT client can refill between periods.
             self.total_frames += buffer_size as u64;
             let start_time = self.pace(ex, buffer_size).await?;
             self.next_frame = start_time
