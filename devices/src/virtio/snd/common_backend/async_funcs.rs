@@ -572,8 +572,15 @@ async fn pcm_worker_loop(
                 },
                 buf = next_buf => buf.map_err(Error::FetchBuffer)?,
             };
-            let worker_status = status_mutex.lock().await;
-            match *worker_status {
+            // Read the status and let go of it. handle_pcm_queue takes this lock after every
+            // descriptor it forwards, and held here it would be held across next_guest_period's
+            // wait for a late period -- during which the queue handler, parked on the lock, is
+            // not reading the queue the period would arrive on. The worker, re-taking the lock
+            // ahead of the handler each time it found the ring with room, starved a guest that
+            // keeps only a period or two in flight (the Windows WaveRT packet engine) into a
+            // filler-then-drop cycle several times a second.
+            let worker_status = *status_mutex.lock().await;
+            match worker_status {
                 WorkerStatus::Quit => {
                     drain_desc_receiver(desc_receiver, sender).await?;
                     if let Err(e) = write_data(dst_buf, None, buffer_writer, concealer).await {
@@ -594,9 +601,11 @@ async fn pcm_worker_loop(
                         write_data(dst_buf, None, buffer_writer, concealer).await?;
                     }
                     Some(None) => {
-                        error!("[Card {}] Unreachable. status should be Quit when the channel is closed", card_index);
+                        // Only release_worker closes the channel, after setting Quit. The status
+                        // is no longer held across the wait, so the release can land while this
+                        // period waits: that is the quit, arriving through the channel.
                         write_data(dst_buf, None, buffer_writer, concealer).await?;
-                        return Err(Error::InvalidPCMWorkerState);
+                        break Ok(());
                     }
                     Some(Some(mut desc_chain)) => {
                         // Periods that went by unfed were played as filler. A guest that stalled
