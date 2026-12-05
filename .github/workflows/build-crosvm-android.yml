@@ -75,6 +75,10 @@ jobs:
               '<project path="external/virglrenderer" name="virglrenderer" remote="droidvm" revision="droidvm" />',
               '<project path="external/virglrenderer" name="virglrenderer" remote="droidvm" revision="wip/winvpu" />'
           )
+          xml = xml.replace(
+              '<project path="packages/modules/Virtualization" name="Virtualization" remote="droidvm" revision="droidvm" />',
+              '<project path="packages/modules/Virtualization" name="Virtualization" remote="droidvm" revision="wip/hackintosh" />'
+          )
           open(p, 'w').write(xml)
           PY
           repo sync -c -j8 --no-tags --no-clone-bundle --fail-fast
