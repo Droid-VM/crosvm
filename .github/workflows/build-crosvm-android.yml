@@ -83,13 +83,18 @@ jobs:
           # Replace external/crosvm with our unified checkout
           rm -rf /mnt/aosp/external/crosvm
           cp -a "$GITHUB_WORKSPACE/crosvm-src" /mnt/aosp/external/crosvm
-          # Grant external/boringssl:libcrypto_static visibility to vendored libdatachannel
+          # Grant external/boringssl:libcrypto_static visibility + com.android.virt apex_available
           python3 - <<'PY'
           p = '/mnt/aosp/external/boringssl/Android.bp'
           txt = open(p).read()
           needle = '    name: "libcrypto_static",\n    visibility: ['
           assert needle in txt, 'libcrypto_static visibility block not found'
           txt = txt.replace(needle, needle + '\n        "//external/crosvm/third_party/libdatachannel",', 1)
+          # Also add com.android.virt to libcrypto_static's apex_available
+          idx = txt.index('name: "libcrypto_static"')
+          aa = txt.index('apex_available: [', idx)
+          insert_at = aa + len('apex_available: [')
+          txt = txt[:insert_at] + '\n        "com.android.virt",' + txt[insert_at:]
           open(p, 'w').write(txt)
           PY
           df -h / /mnt
@@ -115,9 +120,7 @@ jobs:
           cd /mnt/aosp
           source build/envsetup.sh
           lunch aosp_arm64-trunk_staging-eng
-          # Build dependencies at -j2 (keeps RAM <12 GB), then link final crosvm binary at -j1
-          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m libdevices libgpu_display -j2
-          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only -j1
+          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only -j2
           df -h / /mnt
 
       - name: Collect and verify unified crosvm binary
