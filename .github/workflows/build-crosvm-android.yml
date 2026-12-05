@@ -80,6 +80,14 @@ jobs:
           # Replace external/crosvm with our unified checkout
           rm -rf /mnt/aosp/external/crosvm
           cp -a "$GITHUB_WORKSPACE/crosvm-src" /mnt/aosp/external/crosvm
+          # Grant external/boringssl visibility to vendored libdatachannel (WebRTC backend)
+          python3 - <<'PY'
+          p = '/mnt/aosp/external/boringssl/Android.bp'
+          txt = open(p).read()
+          if '//external/crosvm/third_party/libdatachannel' not in txt:
+              txt = txt.replace('visibility: [', 'visibility: [\n        "//external/crosvm/third_party/libdatachannel",')
+              open(p, 'w').write(txt)
+          PY
           df -h / /mnt
 
       - name: Build droidvm-shim (aarch64-unknown-none-softfloat)
