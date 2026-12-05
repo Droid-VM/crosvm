@@ -8,15 +8,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - name: Free disk space, setup /mnt workspace and 8G swap
+      - name: Free disk space and setup /mnt workspace
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo mkdir -p /mnt/aosp && sudo chown "$(id -u):$(id -g)" /mnt/aosp
-          # 8 GiB swap on root volume so Soong + rustc/lld never OOM on 16 GB runner
-          sudo fallocate -l 8G /swapfile_ci
-          sudo chmod 600 /swapfile_ci
-          sudo mkswap /swapfile_ci
-          sudo swapon /swapfile_ci
+          # Fast swap on /mnt ephemeral SSD so heavy rustc/lld link never OOMs or starves OS disk
+          sudo fallocate -l 12G /mnt/swapfile_ci
+          sudo chmod 600 /mnt/swapfile_ci
+          sudo mkswap /mnt/swapfile_ci
+          sudo swapon /mnt/swapfile_ci
+          sudo sysctl -w vm.swappiness=20 || true
           free -h
           df -h / /mnt
 
@@ -77,6 +78,8 @@ jobs:
           open(p, 'w').write(xml)
           PY
           repo sync -c -j8 --no-tags --no-clone-bundle --fail-fast
+          # Drop .repo object cache to free ~15 GB on /mnt before Soong build
+          rm -rf /mnt/aosp/.repo
           # Replace external/crosvm with our unified checkout
           rm -rf /mnt/aosp/external/crosvm
           cp -a "$GITHUB_WORKSPACE/crosvm-src" /mnt/aosp/external/crosvm
@@ -112,7 +115,9 @@ jobs:
           cd /mnt/aosp
           source build/envsetup.sh
           lunch aosp_arm64-trunk_staging-eng
-          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only -j4
+          # Build dependencies at -j2 (keeps RAM <12 GB), then link final crosvm binary at -j1
+          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m libdevices libgpu_display -j2
+          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only -j1
           df -h / /mnt
 
       - name: Collect and verify unified crosvm binary
