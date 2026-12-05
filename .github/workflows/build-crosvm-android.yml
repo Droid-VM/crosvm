@@ -118,9 +118,24 @@ jobs:
         run: |
           set -e
           cd /mnt/aosp
+          # Crosvm-Android/soong c2db518 forwards GOGC into soong_build (env -i):
+          # GOGC=30 cuts soong_build peak heap from ~11+ GiB to ~7.3 GiB on 16 GB runners.
+          export GOGC=30
+          export TERM=dumb
           source build/envsetup.sh
           lunch aosp_arm64-trunk_staging-eng
-          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only -j2
+          # Background telemetry every 120s so we always have live RAM/disk/CPU visibility
+          (
+            while sleep 120; do
+              echo "=== HEARTBEAT $(date -u +%H:%M:%S) ==="
+              free -h | head -3
+              df -h / | tail -1
+              ps -eo pid,pcpu,pmem,rss,comm --sort=-rss | head -5
+            done
+          ) &
+          HB_PID=$!
+          trap "kill $HB_PID 2>/dev/null || true" EXIT
+          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only -j3
           df -h / /mnt
 
       - name: Collect and verify unified crosvm binary
