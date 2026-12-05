@@ -8,10 +8,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - name: Free disk space and setup /mnt workspace
+      - name: Free disk space, setup /mnt workspace and 8G swap
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo mkdir -p /mnt/aosp && sudo chown "$(id -u):$(id -g)" /mnt/aosp
+          # 8 GiB swap on root volume so Soong + rustc/lld never OOM on 16 GB runner
+          sudo fallocate -l 8G /swapfile_ci
+          sudo chmod 600 /swapfile_ci
+          sudo mkswap /swapfile_ci
+          sudo swapon /swapfile_ci
+          free -h
           df -h / /mnt
 
       - name: Checkout unified crosvm
@@ -34,21 +40,34 @@ jobs:
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global color.ui false
 
-      - name: Sync slim AOSP crosvm tree
+      - name: Sync AOSP crosvm tree (wip/vpu + slim prebuilts-rust/sdk)
         run: |
           cd /mnt/aosp
-          repo init -u https://github.com/Droid-VM/crosvm-minimal-manifest.git -b dev -m crosvm-minimal.xml --depth=1 --no-clone-bundle
-          # Patch manifest to use Droid-VM macOS/winvpu forks for virtio-media, v4l2r, virglrenderer + p9
+          repo init -u https://github.com/Droid-VM/crosvm-minimal-manifest.git -b wip/vpu -m crosvm-minimal.xml --depth=1 --no-clone-bundle
+          # Keep all required aosp_arm64/vndk/sysprop/libcxx projects from wip/vpu,
+          # while swapping huge prebuilts/{rust,sdk} to Crosvm-Android slim forks and
+          # pinning virtio-media:macOS, v4l2r:macOS, virglrenderer:wip/winvpu.
           python3 - <<'PY'
           p = '.repo/manifests/crosvm-minimal.xml'
           xml = open(p).read()
           xml = xml.replace(
-              '<project path="external/virtio-media" name="platform/external/virtio-media" />',
-              '<project path="external/virtio-media" name="virtio-media" remote="droidvm" revision="macOS" />\n'
-              '  <project path="external/vm_tools/p9" name="platform/external/vm_tools/p9" revision="main" />'
+              '<project path="prebuilts/rust" name="platform/prebuilts/rust" />',
+              '<project path="prebuilts/rust" name="prebuilts-rust" remote="crosvm-android" />'
           )
           xml = xml.replace(
-              '<project path="external/rust/crates/v4l2r" name="v4l2r" remote="crosvm-android" />',
+              '<project path="prebuilts/sdk" name="platform/prebuilts/sdk" />',
+              '<project path="prebuilts/sdk" name="prebuilts-sdk" remote="crosvm-android" />'
+          )
+          xml = xml.replace(
+              '  <project path="prebuilts/jdk/jdk21" name="platform/prebuilts/jdk/jdk21" />\n',
+              ''
+          )
+          xml = xml.replace(
+              '<project path="external/virtio-media" name="virtio-media" remote="droidvm" revision="droidvm" />',
+              '<project path="external/virtio-media" name="virtio-media" remote="droidvm" revision="macOS" />'
+          )
+          xml = xml.replace(
+              '<project path="external/rust/crates/v4l2r" name="v4l2r" remote="droidvm" revision="wip/vpu" />',
               '<project path="external/rust/crates/v4l2r" name="v4l2r" remote="droidvm" revision="macOS" />'
           )
           xml = xml.replace(
@@ -61,7 +80,7 @@ jobs:
           # Replace external/crosvm with our unified checkout
           rm -rf /mnt/aosp/external/crosvm
           cp -a "$GITHUB_WORKSPACE/crosvm-src" /mnt/aosp/external/crosvm
-          df -h /mnt
+          df -h / /mnt
 
       - name: Build droidvm-shim (aarch64-unknown-none-softfloat)
         run: |
@@ -77,15 +96,15 @@ jobs:
           cp "$OUT/shim.bin" /mnt/aosp/external/crosvm/hypervisor/src/gunyah/shim.bin
           ls -lh "$OUT/shim.bin"
 
-      - name: Build crosvm_device_only_bin (arm64-v8a)
+      - name: Build crosvm_device_only (arm64-v8a)
         shell: bash
         run: |
           set -e
           cd /mnt/aosp
           source build/envsetup.sh
-          lunch aosp_arm64-trunk_staging-eng || lunch aosp_arm64 trunk_staging eng
-          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only_bin -j"$(nproc)"
-          df -h /mnt
+          lunch aosp_arm64-trunk_staging-eng
+          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only -j4
+          df -h / /mnt
 
       - name: Collect and verify unified crosvm binary
         run: |
