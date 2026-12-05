@@ -1,0 +1,128 @@
+name: Build unified crosvm (arm64-v8a)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space and setup /mnt workspace
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo mkdir -p /mnt/aosp && sudo chown "$(id -u):$(id -g)" /mnt/aosp
+          df -h / /mnt
+
+      - name: Checkout unified crosvm
+        uses: actions/checkout@v4
+        with:
+          path: crosvm-src
+          fetch-depth: 1
+
+      - name: Install host tools and Rust bare-metal target
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bc bison build-essential cpio curl flex \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            git git-lfs libncurses-dev libssl-dev python3 rsync unzip zip zlib1g-dev
+          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o /tmp/repo
+          sudo install -m 755 /tmp/repo /usr/local/bin/repo
+          rustup target add aarch64-unknown-none-softfloat
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Sync slim AOSP crosvm tree
+        run: |
+          cd /mnt/aosp
+          repo init -u https://github.com/Droid-VM/crosvm-minimal-manifest.git -b dev -m crosvm-minimal.xml --depth=1 --no-clone-bundle
+          # Patch manifest to use Droid-VM macOS/winvpu forks for virtio-media, v4l2r, virglrenderer + p9
+          python3 - <<'PY'
+          p = '.repo/manifests/crosvm-minimal.xml'
+          xml = open(p).read()
+          xml = xml.replace(
+              '<project path="external/virtio-media" name="platform/external/virtio-media" />',
+              '<project path="external/virtio-media" name="virtio-media" remote="droidvm" revision="macOS" />\n'
+              '  <project path="external/vm_tools/p9" name="platform/external/vm_tools/p9" revision="main" />'
+          )
+          xml = xml.replace(
+              '<project path="external/rust/crates/v4l2r" name="v4l2r" remote="crosvm-android" />',
+              '<project path="external/rust/crates/v4l2r" name="v4l2r" remote="droidvm" revision="macOS" />'
+          )
+          xml = xml.replace(
+              '<project path="external/virglrenderer" name="virglrenderer" remote="droidvm" revision="droidvm" />',
+              '<project path="external/virglrenderer" name="virglrenderer" remote="droidvm" revision="wip/winvpu" />'
+          )
+          open(p, 'w').write(xml)
+          PY
+          repo sync -c -j8 --no-tags --no-clone-bundle --fail-fast
+          # Replace external/crosvm with our unified checkout
+          rm -rf /mnt/aosp/external/crosvm
+          cp -a "$GITHUB_WORKSPACE/crosvm-src" /mnt/aosp/external/crosvm
+          df -h /mnt
+
+      - name: Build droidvm-shim (aarch64-unknown-none-softfloat)
+        run: |
+          set -e
+          SHIM=/mnt/aosp/external/crosvm/droidvm-shim
+          OUT=/mnt/aosp/out/shim
+          ( cd "$SHIM" && cargo build --release --target aarch64-unknown-none-softfloat )
+          mkdir -p "$OUT"
+          cp "$SHIM/target/aarch64-unknown-none-softfloat/release/droidvm-shim" "$OUT/shim.elf"
+          aarch64-linux-gnu-objcopy -O binary "$OUT/shim.elf" "$OUT/shim.bin"
+          simd=$(aarch64-linux-gnu-objdump -d "$OUT/shim.elf" | grep -cE '\s(q|v)[0-9]+(\.|,|\])' || true)
+          [ "$simd" -eq 0 ] || { echo "ERROR: shim uses $simd FP/SIMD instructions"; exit 1; }
+          cp "$OUT/shim.bin" /mnt/aosp/external/crosvm/hypervisor/src/gunyah/shim.bin
+          ls -lh "$OUT/shim.bin"
+
+      - name: Build crosvm_device_only_bin (arm64-v8a)
+        shell: bash
+        run: |
+          set -e
+          cd /mnt/aosp
+          source build/envsetup.sh
+          lunch aosp_arm64-trunk_staging-eng || lunch aosp_arm64 trunk_staging eng
+          ALLOW_MISSING_DEPENDENCIES=true TARGET_BUILD_UNBUNDLED=true m crosvm_device_only_bin -j"$(nproc)"
+          df -h /mnt
+
+      - name: Collect and verify unified crosvm binary
+        run: |
+          set -eu
+          cd /mnt/aosp
+          DEST="$GITHUB_WORKSPACE/crosvm-out"
+          mkdir -p "$DEST"
+          RE=$(ls prebuilts/clang/host/linux-x86/*/bin/llvm-readelf 2>/dev/null | head -1)
+          BIN=$(ls out/soong/.intermediates/external/crosvm/crosvm_device_only/crosvm_device_only_bin/*/crosvm 2>/dev/null | grep -v unstripped | head -1)
+          [ -n "$BIN" ] || { echo "crosvm binary not found"; exit 1; }
+          cp -f "$BIN" "$DEST/crosvm"
+
+          # Verify key unified flags/symbols are present
+          for sym in "--mbi-spis" "--virtio-mmio-gpu" "--virtio-mmio-snd" "--virtio-mmio-media" "--uvc-camera" "msm_vidc"; do
+            strings "$DEST/crosvm" | grep -q -- "$sym" || { echo "MISSING expected string: $sym"; exit 1; }
+            echo "VERIFIED string: $sym"
+          done
+
+          # Collect direct shared libs (excluding bionic & system android libs)
+          SKIP="libc.so libdl.so libm.so libaaudio.so libbinder_ndk.so libcamera2ndk.so libmediandk.so libandroid.so liblog.so"
+          needed() { "$RE" -d "$1" 2>/dev/null | awk -F'[][]' '/NEEDED/{print $2}'; }
+          findso() { find out/soong/.intermediates -path "*android_arm64*_shared*" -name "$1" 2>/dev/null | grep -v unstripped | head -1; }
+          for so in $(needed "$BIN"); do
+            case " $SKIP " in *" $so "*) continue;; esac
+            src=$(findso "$so")
+            if [ -n "$src" ]; then
+              cp -f "$src" "$DEST/"
+              echo "  + $so ($src)"
+            else
+              echo "  ? $so (system/device)"
+            fi
+          done
+          (cd "$DEST" && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -lh "$DEST"
+
+      - name: Upload unified crosvm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crosvm-unified-arm64
+          path: crosvm-out/
