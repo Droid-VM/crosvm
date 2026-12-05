@@ -80,23 +80,14 @@ jobs:
           # Replace external/crosvm with our unified checkout
           rm -rf /mnt/aosp/external/crosvm
           cp -a "$GITHUB_WORKSPACE/crosvm-src" /mnt/aosp/external/crosvm
-          # Grant external/boringssl visibility to vendored libdatachannel (WebRTC backend)
+          # Grant external/boringssl:libcrypto_static visibility to vendored libdatachannel
           python3 - <<'PY'
-          import re
           p = '/mnt/aosp/external/boringssl/Android.bp'
           txt = open(p).read()
-          if '//external/crosvm/third_party/libdatachannel' not in txt:
-              txt = re.sub(
-                  r'default_visibility:\s*\[\s*"//visibility:private"\s*\]',
-                  'default_visibility: ["//external/crosvm/third_party/libdatachannel"]',
-                  txt,
-              )
-              txt = re.sub(
-                  r'(?<![a-z_])visibility:\s*\[(?!\s*"//visibility:(?:public|private)")',
-                  'visibility: [\n        "//external/crosvm/third_party/libdatachannel",',
-                  txt,
-              )
-              open(p, 'w').write(txt)
+          needle = '    name: "libcrypto_static",\n    visibility: ['
+          assert needle in txt, 'libcrypto_static visibility block not found'
+          txt = txt.replace(needle, needle + '\n        "//external/crosvm/third_party/libdatachannel",', 1)
+          open(p, 'w').write(txt)
           PY
           df -h / /mnt
 
