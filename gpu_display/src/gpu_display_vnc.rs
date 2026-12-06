@@ -896,6 +896,14 @@ impl DisplayVnc {
 }
 
 impl DisplayT for DisplayVnc {
+    /// Runs first on every wakeup of this display's event. Input is not the only thing that writes
+    /// it any more -- a client connecting and an H.264 stream joining do too, without queueing an
+    /// event -- so it is read here rather than only when input is drained, or a level-triggered
+    /// wait would spin on a wakeup nobody consumes.
+    fn flush(&self) {
+        let _ = self.event.wait_timeout(std::time::Duration::ZERO);
+    }
+
     /// Whether this sink has a GPU half, which is whether a Vulkan blit context came up.
     ///
     /// The answer used to be a flat `false`, which was honest while there was no `import_resource`

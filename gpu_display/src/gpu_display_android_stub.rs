@@ -109,6 +109,14 @@ extern "C" fn android_display_has_consumer(_ctx: *mut AndroidDisplayContext) -> 
     false
 }
 
+#[no_mangle]
+extern "C" fn android_display_set_consumer_event(_ctx: *mut AndroidDisplayContext, _fd: i32) {}
+
+#[no_mangle]
+extern "C" fn android_display_consumer_generation(_ctx: *mut AndroidDisplayContext) -> u64 {
+    0
+}
+
 // The headless blit context (the VNC sink's GPU half) lives in the same native library, so its
 // symbols need standing in for on the same builds. `create` returning null is the whole answer: it
 // is what the real one returns on a machine with no Vulkan blit driver named, and the sink treats

@@ -617,6 +617,15 @@ impl VirtioGpuScanout {
             Some(id) => id,
             _ => return Ok(OkNoData),
         };
+        // Nobody is watching any sink of this screen: skip the readback, the copy and the blit
+        // altogether. Safe only because a frame skipped here is not lost for good -- a consumer
+        // arriving wakes the display, and `VirtioGpu::process_display` then presents the scanout's
+        // current resource again (see `GpuDisplay::take_consumer_arrival`). Cursors are not gated:
+        // they are tiny, and their surface rides on the scanout's.
+        if matches!(self.scanout_type, SurfaceType::Scanout) && !display.borrow().has_consumer() {
+            note_flush_route("no consumer: frame skipped");
+            return Ok(OkNoData);
+        }
         strace!(
             "flush.enter res={} surface={} {}x{} scanout_data={:?} pool_iovecs={}",
             resource.resource_id,
@@ -1553,7 +1562,48 @@ impl VirtioGpu {
             }
         }
 
+        let arrived = display.take_consumer_arrival();
+        drop(display);
+        if arrived {
+            self.represent_scanouts();
+        }
+
         ProcessDisplayResult::Success
+    }
+
+    /// Presents every scanout's current resource again, in full.
+    ///
+    /// For a consumer that has just arrived: frames are skipped while nobody watches, and a guest
+    /// that has gone idle will not flush again, so without this the viewer gets whatever the sink
+    /// last held. The resource a scanout is bound to is the guest's front buffer, which the guest
+    /// does not draw into while it is scanned out, so what this reads is what the guest is showing.
+    ///
+    /// A completion fence from this flip is dropped rather than parked: there is no RESOURCE_FLUSH
+    /// to defer, and parking it would hang it on whatever command the guest happens to send next.
+    fn represent_scanouts(&mut self) {
+        let ids: Vec<u32> = self
+            .scanouts
+            .iter()
+            .filter(|(_, s)| s.resource_id.is_some() && s.surface_id.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let Some(scanout) = self.scanouts.get_mut(&id) else {
+                continue;
+            };
+            let Some(resource_id) = scanout.resource_id else {
+                continue;
+            };
+            let Some(resource) = self.resources.get_mut(&resource_id.get()) else {
+                continue;
+            };
+            if let Err(e) = scanout.flush(&self.display, resource, &mut self.rutabaga) {
+                warn!("re-presenting scanout {} for an arriving consumer failed: {:?}", id, e);
+            }
+            if let Some(surface_id) = scanout.surface_id {
+                drop(self.display.borrow_mut().take_flip_completion_fence(surface_id));
+            }
+        }
     }
 
     /// Sets the given resource id as the source of scanout to the display.
