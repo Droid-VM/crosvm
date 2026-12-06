@@ -96,6 +96,22 @@ const AAUDIO_FORMAT_PCM_I32: AaudioFormatT = 4;
 /// lands on the deep-buffer output instead, 168 ms. Hence the data callback.
 const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
 const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
+const AAUDIO_STREAM_STATE_CLOSING: i32 = 11;
+const AAUDIO_STREAM_STATE_CLOSED: i32 = 12;
+const AAUDIO_STREAM_STATE_DISCONNECTED: i32 = 13;
+
+fn stream_is_dead(stream_ptr: *mut AAudioStream) -> bool {
+    if stream_ptr.is_null() {
+        return true;
+    }
+    // SAFETY: `stream_ptr` is a live stream handle owned by `AAudioStreamPtr`.
+    matches!(
+        unsafe { AAudioStream_getState(stream_ptr) },
+        AAUDIO_STREAM_STATE_CLOSING
+            | AAUDIO_STREAM_STATE_CLOSED
+            | AAUDIO_STREAM_STATE_DISCONNECTED
+    )
+}
 /// Guest periods the output ring holds. The ring is what paces an output stream: periods are
 /// taken from the guest as fast as it has room, so what the guest queued ahead (40 ms for the
 /// macOS driver) moves here, where it covers a stall of this side as well as one of the guest's.
@@ -367,6 +383,9 @@ impl AAudioStreamPtr {
 
     /// Closes the stream the platform has already taken away, so the next attempt starts clean.
     fn mark_lost(&mut self, reason: &str) {
+        if self.reported_lost && self.stream_ptr.is_null() {
+            return;
+        }
         if !self.reported_lost {
             warn!(
                 "host audio endpoint {} lost ({}); continuing in silence",
@@ -647,6 +666,7 @@ fn open_aaudio_stream(open: &OpenParams) -> Result<*mut AAudioStream, BoxError> 
             return Err(Box::new(AAudioError::StreamOpen));
         }
         if AAudioStreamBuilder_delete(builder) != AAUDIO_OK {
+            AAudioStream_close(stream_ptr);
             return Err(Box::new(AAudioError::StreamBuilderDelete));
         }
         if AAudioStream_requestStart(stream_ptr) != AAUDIO_OK {
@@ -791,7 +811,9 @@ impl AsyncBufferCommit for AndroidAudioStreamCommit {
                 // waited on, bounded at twice the audio the period holds so a wedged stream
                 // cannot stall the virtio-snd worker; past that the rest is dropped, and said so.
                 if let Some(ring) = self.stream.open.ring.clone() {
-                    if ring.lost.load(Ordering::Relaxed) {
+                    // Consume the disconnect flag once; leaving it set would call mark_lost() on
+                    // every period and postpone `retry_at` forever so try_reconnect() never fires.
+                    if ring.lost.swap(false, Ordering::AcqRel) {
                         self.stream.mark_lost("disconnected");
                     }
                 }
@@ -825,6 +847,11 @@ impl AsyncBufferCommit for AndroidAudioStreamCommit {
                         timeout,
                         (data.len() - taken) / self.frame_size
                     );
+                    if ring.lost.swap(false, Ordering::AcqRel)
+                        || stream_is_dead(self.stream.stream_ptr)
+                    {
+                        self.stream.mark_lost("disconnected");
+                    }
                 }
             }
         }
@@ -1036,6 +1063,9 @@ impl AsyncCaptureBufferStream for AudioStream {
         if frames_read < 0 {
             self.buffer_drop.stream.mark_lost("read failed");
             self.buffer.fill(0);
+        } else if frames_read == 0 && stream_is_dead(self.buffer_drop.stream.stream_ptr) {
+            self.buffer_drop.stream.mark_lost("disconnected");
+            self.buffer.fill(0);
         } else if (frames_read as usize) < buffer_size {
             warn!(
                 "AAudio stream read data not enough. frames read: {frames_read}, buffer size: {buffer_size}",
@@ -1052,6 +1082,9 @@ impl AsyncCaptureBufferStream for AudioStream {
 
 impl Drop for AAudioStreamPtr {
     fn drop(&mut self) {
+        if self.stream_ptr.is_null() {
+            return;
+        }
         // SAFETY:
         // Interfacing with the AAudio C API. Assumes correct linking
         // and `stream_ptr` are valid and properly initialized.
@@ -1398,6 +1431,28 @@ mod tests {
         assert_eq!(stream.total_frames, PERIOD_FRAMES as u64);
         let due = deadline_after(PERIOD_FRAMES as u64);
         assert!(stream.next_frame >= before + due && stream.next_frame <= after + due);
+    }
+
+    /// A disconnect signal on the output ring must be consumed once so subsequent periods do not
+    /// keep postponing `retry_at` and starve `try_reconnect()`.
+    #[test]
+    fn lost_output_ring_does_not_starve_reconnect() {
+        let mut stream = seeded_stream(AndroidAudioStreamDirection::Output, 0);
+        let ring = Arc::new(OutputRing::new(PERIOD_FRAMES * FRAME_SIZE * 2, FRAME_SIZE));
+        ring.lost.store(true, Ordering::Release);
+        stream.buffer_drop.stream.open.ring = Some(Arc::clone(&ring));
+        stream.buffer_drop.stream.reported_lost = false;
+
+        poll_once(AsyncBufferCommit::commit(&mut stream.buffer_drop, PERIOD_FRAMES));
+        assert!(!ring.lost.load(Ordering::Acquire));
+        let first_retry_at = stream.buffer_drop.stream.retry_at;
+
+        // Even if the lost flag is somehow raised again while already disconnected, retry_at
+        // stays anchored so reconnect is not pushed back indefinitely.
+        ring.lost.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(5));
+        poll_once(AsyncBufferCommit::commit(&mut stream.buffer_drop, PERIOD_FRAMES));
+        assert_eq!(stream.buffer_drop.stream.retry_at, first_retry_at);
     }
     // The seven AAudio entry points this fork added and that `libaaudio_stub` never grew. The
     // host test binary does not link without them: both paths under test reach
