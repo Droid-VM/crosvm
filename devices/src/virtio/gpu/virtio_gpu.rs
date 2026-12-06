@@ -271,6 +271,9 @@ struct VirtioGpuResource {
     // handle"), so without this the frame falls to a per-frame CPU copy via pool_scanout_iovecs.
     // Only retained for blobs large enough to be a scanout (POOL_SCANOUT_DMABUF_MIN_SIZE).
     pool_scanout_dmabuf: Option<SafeDescriptor>,
+
+    // True when created via VIRTIO_GPU_CMD_RESOURCE_CREATE_2D (e.g. UEFI GOP framebuffer).
+    is_2d: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -303,6 +306,7 @@ impl VirtioGpuResource {
             pool_scanout_iovecs: None,
             scanout_blob_map: None,
             pool_scanout_dmabuf: None,
+            is_2d: false,
         }
     }
 
@@ -368,6 +372,8 @@ struct VirtioGpuScanout {
     // The pool branch needs its own counter: sharing one with the transfer_read probe means a
     // low-frequency path can sit on the wrong side of the modulus forever and never report.
     pool_probe_counter: u64,
+    // Hash of the last frame presented by active 2D direct-framebuffer polling (UEFI GOP).
+    active_2d_last_hash: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -405,6 +411,7 @@ impl VirtioGpuScanout {
             flush_staging: Vec::new(),
             flush_probe_counter: 0,
             pool_probe_counter: 0,
+            active_2d_last_hash: None,
         }
     }
 
@@ -425,6 +432,7 @@ impl VirtioGpuScanout {
             flush_probe_counter: 0,
             pool_probe_counter: 0,
             flush_staging: Vec::new(),
+            active_2d_last_hash: None,
         }
     }
 
@@ -1251,6 +1259,73 @@ impl VirtioGpuScanout {
     }
 }
 
+const BOOT_FB_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(target_arch = "aarch64")]
+fn dcache_line_size() -> usize {
+    let ctr: u64;
+    // SAFETY: reading CTR_EL0 from EL0 has no side effects.
+    unsafe {
+        std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    }
+    4usize << ((ctr >> 16) & 0xf)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn invalidate_dcache_range(ptr: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let mut addr = (ptr as usize) & !(line - 1);
+    let end = (ptr as usize).saturating_add(len);
+    while addr < end {
+        // SAFETY: `dc civac` cleans and invalidates the host cache line for a valid guest-memory
+        // mapping before reading pixels written by a write-combining guest (e.g. Windows bootvid).
+        unsafe {
+            std::arch::asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr += line;
+    }
+    // SAFETY: memory barrier.
+    unsafe {
+        std::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn invalidate_dcache_range(_ptr: *const u8, _len: usize) {}
+
+fn hash_frame_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let word = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h ^= word;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in chunks.remainder() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Linear guest-RAM framebuffer inherited from a UEFI 2D scanout across `ExitBootServices()`
+/// device reset. Polled onto scanout 0's display surface until an OS virtio-gpu driver takes over
+/// via `SET_SCANOUT` / `SET_SCANOUT_BLOB`.
+struct BootFramebuffer {
+    mem: GuestMemory,
+    iovecs: Vec<(GuestAddress, usize)>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    surface_id: Option<u32>,
+    staging: Vec<u8>,
+    last_hash: u64,
+    has_presented: bool,
+}
+
 /// Handles functionality related to displays, input events and hypervisor memory management.
 pub struct VirtioGpu {
     display: Rc<RefCell<GpuDisplay>>,
@@ -1269,6 +1344,7 @@ pub struct VirtioGpu {
     /// Deliberately NOT snapshot'd: a fence outstanding across a snapshot degrades to the
     /// synchronous completion the pre-fence code always had.
     pending_flip_fence: Option<base::SafeDescriptor>,
+    boot_fb: Option<BootFramebuffer>,
 }
 
 // Only the 2D mode is supported. Notes on `VirtioGpu` fields:
@@ -1408,8 +1484,253 @@ impl VirtioGpu {
             udmabuf_driver,
             deferred_snapshot_load: None,
             pending_flip_fence: None,
+            boot_fb: None,
             snapshot_scratch_directory,
         })
+    }
+
+    /// Captures scanout 0's active 2D linear backing store before a reset so early OS boot
+    /// (Windows boot animation, WinRE, Safe Mode, BSOD) continues rendering on scanout 0 without
+    /// a separate simplefb display.
+    fn capture_boot_framebuffer(&mut self, mem: &GuestMemory) {
+        let Some(scanout) = self.scanouts.get(&0) else {
+            return;
+        };
+        let Some(rid) = scanout.resource_id else {
+            return;
+        };
+        let Some(resource) = self.resources.get(&rid.get()) else {
+            return;
+        };
+        if !resource.is_2d || resource.scanout_data.is_some() {
+            return;
+        }
+        let Some(iovecs) = resource.backing_iovecs.clone() else {
+            return;
+        };
+        let width = resource.width;
+        let height = resource.height;
+        let Some(stride) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = (stride as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if width == 0 || height == 0 || total_bytes == 0 || total_bytes > BOOT_FB_MAX_BYTES {
+            return;
+        }
+        let mut covered = 0usize;
+        for &(addr, len) in &iovecs {
+            if covered >= total_bytes {
+                break;
+            }
+            let take = len.min(total_bytes - covered);
+            if mem.get_slice_at_addr(addr, take).is_err() {
+                return;
+            }
+            covered += take;
+        }
+        if covered < total_bytes {
+            return;
+        }
+
+        self.clear_boot_framebuffer();
+        info!(
+            "gpu reset: captured linear boot framebuffer {}x{} ({} segs)",
+            width,
+            height,
+            iovecs.len()
+        );
+        self.boot_fb = Some(BootFramebuffer {
+            mem: mem.clone(),
+            iovecs,
+            width,
+            height,
+            stride,
+            surface_id: None,
+            staging: vec![0u8; total_bytes],
+            last_hash: 0,
+            has_presented: false,
+        });
+    }
+
+    pub fn clear_boot_framebuffer(&mut self) {
+        if let Some(mut fb) = self.boot_fb.take() {
+            if let Some(sid) = fb.surface_id.take() {
+                self.display.borrow_mut().release_surface(sid);
+            }
+            info!(
+                "gpu: released linear boot framebuffer ({}x{})",
+                fb.width, fb.height
+            );
+        }
+    }
+
+    pub fn has_boot_framebuffer(&self) -> bool {
+        self.boot_fb.is_some()
+    }
+
+    pub fn poll_boot_framebuffer(&mut self) {
+        let Some(fb) = self.boot_fb.as_mut() else {
+            return;
+        };
+        if fb.surface_id.is_none() {
+            let params =
+                DisplayParameters::default_with_mode(DisplayMode::Windowed(fb.width, fb.height));
+            match self.display.borrow_mut().create_surface(
+                None,
+                Some(0),
+                &params,
+                SurfaceType::Scanout,
+            ) {
+                Ok(sid) => fb.surface_id = Some(sid),
+                Err(e) => {
+                    warn!(
+                        "boot_fb: failed to create surface {}x{}: {:?}",
+                        fb.width, fb.height, e
+                    );
+                    return;
+                }
+            }
+        }
+
+        let total = fb.staging.len();
+        let mut dst_off = 0usize;
+        for &(addr, len) in &fb.iovecs {
+            if dst_off >= total {
+                break;
+            }
+            let take = len.min(total - dst_off);
+            let Ok(slice) = fb.mem.get_slice_at_addr(addr, take) else {
+                return;
+            };
+            invalidate_dcache_range(slice.as_ptr(), take);
+            // SAFETY: `slice` covers `take` bytes of guest RAM and does not overlap `fb.staging`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    fb.staging.as_mut_ptr().add(dst_off),
+                    take,
+                );
+            }
+            dst_off += take;
+        }
+        if dst_off < total {
+            return;
+        }
+
+        let hash = hash_frame_bytes(&fb.staging);
+        if !fb.has_presented || hash != fb.last_hash {
+            if let Some(surface_id) = fb.surface_id {
+                let frame = ScanoutFrame {
+                    bytes: &fb.staging,
+                    stride: fb.stride,
+                    width: fb.width,
+                    height: fb.height,
+                    fourcc: DRM_FORMAT_XRGB8888,
+                    damage: Damage::Full,
+                };
+                let outcome = self.display.borrow_mut().present_frame(surface_id, &frame);
+                if matches!(outcome, PresentOutcome::Flipped) {
+                    fb.last_hash = hash;
+                    fb.has_presented = true;
+                }
+            }
+        }
+        let _ = self.display.borrow_mut().dispatch_events();
+    }
+
+    pub fn has_active_2d_scanout(&self) -> bool {
+        if self.boot_fb.is_some() {
+            return false;
+        }
+        let Some(scanout) = self.scanouts.get(&0) else {
+            return false;
+        };
+        if scanout.surface_id.is_none() {
+            return false;
+        }
+        let Some(rid) = scanout.resource_id else {
+            return false;
+        };
+        self.resources.get(&rid.get()).is_some_and(|r| {
+            r.is_2d && r.scanout_data.is_none() && r.backing_iovecs.is_some()
+        })
+    }
+
+    /// Presents direct guest writes to an active 2D UEFI GOP scanout (e.g. bootmgfw.efi /
+    /// winload.efi writing straight into `FrameBufferBase` without calling `Gop->Blt`).
+    pub fn poll_active_2d_scanout(&mut self, mem: &GuestMemory) {
+        if self.boot_fb.is_some() {
+            return;
+        }
+        let Some(scanout) = self.scanouts.get_mut(&0) else {
+            return;
+        };
+        let (Some(surface_id), Some(rid)) = (scanout.surface_id, scanout.resource_id) else {
+            return;
+        };
+        let Some(resource) = self.resources.get(&rid.get()) else {
+            return;
+        };
+        if !resource.is_2d || resource.scanout_data.is_some() {
+            return;
+        }
+        let Some(iovecs) = resource.backing_iovecs.as_ref() else {
+            return;
+        };
+        let width = resource.width;
+        let height = resource.height;
+        let Some(stride) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(total) = (stride as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if width == 0 || height == 0 || total == 0 || total > BOOT_FB_MAX_BYTES {
+            return;
+        }
+        if scanout.flush_staging.len() < total {
+            scanout.flush_staging.resize(total, 0);
+        }
+        let mut dst_off = 0usize;
+        for &(addr, len) in iovecs {
+            if dst_off >= total {
+                break;
+            }
+            let take = len.min(total - dst_off);
+            let Ok(slice) = mem.get_slice_at_addr(addr, take) else {
+                return;
+            };
+            invalidate_dcache_range(slice.as_ptr(), take);
+            // SAFETY: `slice` covers `take` bytes of guest RAM and does not overlap `flush_staging`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    scanout.flush_staging.as_mut_ptr().add(dst_off),
+                    take,
+                );
+            }
+            dst_off += take;
+        }
+        if dst_off < total {
+            return;
+        }
+        let hash = hash_frame_bytes(&scanout.flush_staging[..total]);
+        if scanout.active_2d_last_hash != Some(hash) {
+            let frame = ScanoutFrame {
+                bytes: &scanout.flush_staging[..total],
+                stride,
+                width,
+                height,
+                fourcc: DRM_FORMAT_XRGB8888,
+                damage: Damage::Full,
+            };
+            let outcome = self.display.borrow_mut().present_frame(surface_id, &frame);
+            if matches!(outcome, PresentOutcome::Flipped) {
+                scanout.active_2d_last_hash = Some(hash);
+            }
+        }
     }
 
     /// Imports the event device
@@ -1564,6 +1885,12 @@ impl VirtioGpu {
         resource_id: u32,
         scanout_data: Option<VirtioScanoutBlobData>,
     ) -> VirtioGpuResult {
+        if scanout_id == 0 && resource_id != 0 {
+            self.clear_boot_framebuffer();
+            if let Some(scanout) = self.scanouts.get_mut(&0) {
+                scanout.active_2d_last_hash = None;
+            }
+        }
         strace!(
             "set_scanout.enter scanout={} res={} rect={}x{}+{}+{} blob={:?}",
             scanout_id,
@@ -1907,6 +2234,19 @@ impl VirtioGpu {
     /// Rutabaga backend.
     pub fn poll_descriptor(&self) -> Option<SafeDescriptor> {
         self.rutabaga.poll_descriptor().map(to_safe_descriptor)
+    }
+
+    /// Creates a 2D resource and marks it eligible for linear boot framebuffer capture.
+    pub fn resource_create_2d(
+        &mut self,
+        resource_id: u32,
+        resource_create_3d: ResourceCreate3D,
+    ) -> VirtioGpuResult {
+        let res = self.resource_create_3d(resource_id, resource_create_3d)?;
+        if let Some(resource) = self.resources.get_mut(&resource_id) {
+            resource.is_2d = true;
+        }
+        Ok(res)
     }
 
     /// Creates a 3D resource with the given properties and resource_id.
@@ -2628,9 +2968,13 @@ impl VirtioGpu {
     /// the rutabaga render server alive so re-init is instant. Lets a guest that takes the device
     /// over from another one (UEFI firmware -> OS) recreate resource ids from scratch -- rutabaga
     /// rejects a duplicate resource id otherwise.
-    pub fn reset(&mut self) -> anyhow::Result<()> {
+    pub fn reset(&mut self, mem: Option<&GuestMemory>) -> anyhow::Result<()> {
+        if let Some(mem) = mem {
+            self.capture_boot_framebuffer(mem);
+        }
         for scanout in self.scanouts.values_mut() {
             scanout.resource_id = None;
+            scanout.active_2d_last_hash = None;
             // Drop the previous guest's surface: update_scanout_resource() only recreates a
             // surface when the modeset size differs from scanout.width/height, so after the
             // restore below, an OS modeset to the configured size would otherwise keep using a
@@ -2793,5 +3137,11 @@ impl VirtioGpu {
         }
 
         self.rutabaga.resume().context("failed to resume rutabaga")
+    }
+}
+
+impl Drop for VirtioGpu {
+    fn drop(&mut self) {
+        self.clear_boot_framebuffer();
     }
 }

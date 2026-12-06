@@ -768,7 +768,7 @@ impl Frontend {
                 };
 
                 self.virtio_gpu
-                    .resource_create_3d(resource_id, resource_create_3d)
+                    .resource_create_2d(resource_id, resource_create_3d)
             }
             GpuCommand::ResourceUnref(info) => {
                 self.virtio_gpu
@@ -1518,12 +1518,27 @@ impl Worker {
         // VM's life, which is correct: that guest is painting the simplefb screen, and the
         // simplefb screen has its own exporter to paint it on. This device's screen keeps the
         // last frame the firmware put there, and nothing about that is this thread's to fix.
+        const BOOT_FB_POLL_INTERVAL: Duration = Duration::from_millis(33);
         loop {
-            let request = match self.request_receiver.recv() {
-                Ok(r) => r,
-                Err(_) => {
-                    info!("virtio gpu worker connection ended, exiting.");
-                    return;
+            let request = if self.state.virtio_gpu.has_boot_framebuffer() {
+                match self.request_receiver.recv_timeout(BOOT_FB_POLL_INTERVAL) {
+                    Ok(r) => r,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.state.virtio_gpu.poll_boot_framebuffer();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        info!("virtio gpu worker connection ended, exiting.");
+                        return;
+                    }
+                }
+            } else {
+                match self.request_receiver.recv() {
+                    Ok(r) => r,
+                    Err(_) => {
+                        info!("virtio gpu worker connection ended, exiting.");
+                        return;
+                    }
                 }
             };
 
@@ -1618,6 +1633,7 @@ impl Worker {
         // on_activate() resumes unconditionally, which already happens on the very first activate,
         // so an unpaired resume is safe.)
         self.fence_handler_resources.lock().take();
+        let mem = self.activation_resources.as_ref().map(|r| r.mem.clone());
         self.activation_resources = None;
         // Descriptors and display fences belong to the queues being reset.
         // Never return them through the replacement control queue. Renderer
@@ -1628,7 +1644,7 @@ impl Worker {
         // used then reset the device) can recreate resource ids from a clean slate.
         self.state
             .virtio_gpu
-            .reset()
+            .reset(mem.as_ref())
             .context("failed to reset VirtioGpu")?;
         Ok(())
     }
@@ -1719,20 +1735,42 @@ impl Worker {
         // might be handled first instead of the other way around.  In practice, the cursor queue
         // isn't used so this isn't a huge issue.
 
+        const BOOT_FB_POLL_INTERVAL: Duration = Duration::from_millis(33);
+        let mut last_boot_poll = std::time::Instant::now()
+            .checked_sub(BOOT_FB_POLL_INTERVAL)
+            .unwrap_or_else(std::time::Instant::now);
+
         loop {
             // A pending flip fence bounds the wait: its fd wakes us the moment the display is
             // done, and the deadline turns a fence that never fires into a bounded hiccup
             // instead of a frozen guest compositor.
-            let events = match self.state.next_flip_fence_deadline() {
-                Some(deadline) => {
-                    let timeout = deadline
+            let needs_boot_poll = self.state.virtio_gpu.has_boot_framebuffer()
+                || self.state.virtio_gpu.has_active_2d_scanout();
+            let poll_timeout = if needs_boot_poll {
+                Some(BOOT_FB_POLL_INTERVAL)
+            } else {
+                None
+            };
+            let wait_timeout = match (self.state.next_flip_fence_deadline(), poll_timeout) {
+                (Some(deadline), Some(poll)) => Some(
+                    deadline
                         .saturating_duration_since(std::time::Instant::now())
-                        .max(Duration::from_millis(1));
-                    event_manager
-                        .wait_ctx
-                        .wait_timeout(timeout)
-                        .context("failed polling for gpu worker events")?
-                }
+                        .max(Duration::from_millis(1))
+                        .min(poll),
+                ),
+                (Some(deadline), None) => Some(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .max(Duration::from_millis(1)),
+                ),
+                (None, Some(poll)) => Some(poll),
+                (None, None) => None,
+            };
+            let events = match wait_timeout {
+                Some(timeout) => event_manager
+                    .wait_ctx
+                    .wait_timeout(timeout)
+                    .context("failed polling for gpu worker events")?,
                 None => event_manager
                     .wait_ctx
                     .wait()
@@ -1889,6 +1927,18 @@ impl Worker {
 
             if needs_config_interrupt {
                 activation_resources.interrupt.signal_config_changed();
+            }
+
+            if last_boot_poll.elapsed() >= BOOT_FB_POLL_INTERVAL {
+                if self.state.virtio_gpu.has_boot_framebuffer() {
+                    self.state.virtio_gpu.poll_boot_framebuffer();
+                    last_boot_poll = std::time::Instant::now();
+                } else if self.state.virtio_gpu.has_active_2d_scanout() {
+                    self.state
+                        .virtio_gpu
+                        .poll_active_2d_scanout(&activation_resources.mem);
+                    last_boot_poll = std::time::Instant::now();
+                }
             }
         }
     }
