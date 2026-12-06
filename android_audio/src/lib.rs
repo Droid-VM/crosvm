@@ -136,6 +136,7 @@ extern "C" {
     ) -> AaudioResultT;
     fn AAudioStream_getBufferSizeInFrames(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_requestStart(stream: *mut AAudioStream) -> AaudioResultT;
+    fn AAudioStream_getState(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_read(
         stream: *mut AAudioStream,
         buffer: *mut c_void,
@@ -156,6 +157,12 @@ extern "C" {
 /// Short enough that plugging a headset back in is not a noticeable wait, long enough that an
 /// endpoint which is simply gone costs almost nothing to keep asking about.
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
+const AAUDIO_STREAM_STATE_STARTING: i32 = 3;
+const AAUDIO_STREAM_STATE_STARTED: i32 = 4;
+const AAUDIO_STREAM_STATE_DISCONNECTED: i32 = 13;
+/// Consecutive zero-progress write timeouts before treating the stream as wedged (e.g. an audio
+/// route switch that halted the sink without returning an error code) and reopening it.
+const MAX_CONSECUTIVE_STALLS: u32 = 3;
 
 /// Everything needed to open the stream, kept so it can be opened again.
 #[derive(Clone)]
@@ -198,11 +205,34 @@ struct AAudioStreamPtr {
     /// as far as the platform is concerned, and on the capture side that means the recording
     /// indicator stays lit for a guest that has stopped recording.
     idle: bool,
+    /// Consecutive write periods that timed out with zero frames accepted.
+    consecutive_stalls: u32,
 }
 
 impl AAudioStreamPtr {
     fn connected(&self) -> bool {
         !self.stream_ptr.is_null()
+    }
+
+    /// Checks whether the live AAudio stream is still active; if Android disconnected or stopped
+    /// it (such as on wired/USB-C/Bluetooth headset plug or unplug), closes it and schedules a
+    /// clean reconnect on the active route.
+    fn check_connected(&mut self) -> bool {
+        if self.stream_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `stream_ptr` is non-null and owned by `self` until closed in `mark_lost`.
+        let state = unsafe { AAudioStream_getState(self.stream_ptr) };
+        if state != AAUDIO_STREAM_STATE_STARTING && state != AAUDIO_STREAM_STATE_STARTED {
+            let reason = if state == AAUDIO_STREAM_STATE_DISCONNECTED {
+                "disconnected"
+            } else {
+                "stream stopped"
+            };
+            self.mark_lost(reason);
+            return false;
+        }
+        true
     }
 
     /// Closes the stream the platform has already taken away, so the next attempt starts clean.
@@ -226,6 +256,7 @@ impl AAudioStreamPtr {
             }
             self.stream_ptr = std::ptr::null_mut();
         }
+        self.consecutive_stalls = 0;
         self.retry_at = Instant::now() + RECONNECT_INTERVAL;
     }
 
@@ -260,6 +291,7 @@ impl AAudioStreamPtr {
             Ok(ptr) => {
                 self.stream_ptr = ptr;
                 self.reported_lost = false;
+                self.consecutive_stalls = 0;
                 warn!(
                     "host audio endpoint {} is back",
                     if self.open.host_key.is_empty() {
@@ -622,7 +654,7 @@ impl AsyncBufferCommit for AndroidAudioStreamCommit {
                 // for. The wait is bounded at twice the audio the buffer holds so a wedged
                 // stream cannot stall the virtio-snd worker.
                 self.stream.try_reconnect();
-                if !self.stream.connected() {
+                if !self.stream.check_connected() {
                     // Nowhere to put it. The guest's stream is still running, so this period is
                     // simply not heard -- which is what a gap in the audio sounds like, and is
                     // the point: the alternative is telling the guest its device vanished and
@@ -654,12 +686,24 @@ impl AsyncBufferCommit for AndroidAudioStreamCommit {
                         break;
                     }
                     if frames_written == 0 {
-                        // Timed out with no progress: dropping the rest is all that is left,
-                        // but say so -- silently discarding audio is what made this hard to
-                        // find in the first place.
-                        warn!("Android Audio Stream: dropping {} frames after timeout", remaining);
+                        // AAudio may return 0 instead of AAUDIO_ERROR_DISCONNECTED after an audio
+                        // route change (e.g. headset plug/unplug). Check stream state immediately
+                        // and force a reconnect if consecutive periods make no progress.
+                        if self.stream.check_connected() {
+                            self.stream.consecutive_stalls =
+                                self.stream.consecutive_stalls.saturating_add(1);
+                            if self.stream.consecutive_stalls >= MAX_CONSECUTIVE_STALLS {
+                                self.stream.mark_lost("write stalled");
+                            } else {
+                                warn!(
+                                    "Android Audio Stream: dropping {} frames after timeout",
+                                    remaining
+                                );
+                            }
+                        }
                         break;
                     }
+                    self.stream.consecutive_stalls = 0;
                     written += frames_written as usize;
                 }
             }
@@ -690,6 +734,7 @@ impl AudioStream {
             retry_at: Instant::now(),
             reported_lost: false,
             idle: false,
+            consecutive_stalls: 0,
         };
         let buffer_drop = AndroidAudioStreamCommit {
             stream,
@@ -828,7 +873,7 @@ impl AsyncCaptureBufferStream for AudioStream {
         }
 
         self.buffer_drop.stream.try_reconnect();
-        if !self.buffer_drop.stream.connected() {
+        if !self.buffer_drop.stream.check_connected() {
             // Nothing is listening. Hand the guest silence rather than an error: its stream keeps
             // running and the recording has a gap, which is recoverable, where a failed read
             // would end the application's capture.
@@ -871,6 +916,9 @@ impl AsyncCaptureBufferStream for AudioStream {
 
 impl Drop for AAudioStreamPtr {
     fn drop(&mut self) {
+        if self.stream_ptr.is_null() {
+            return;
+        }
         // SAFETY:
         // Interfacing with the AAudio C API. Assumes correct linking
         // and `stream_ptr` are valid and properly initialized.
