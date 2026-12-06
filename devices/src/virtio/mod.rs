@@ -58,6 +58,8 @@ pub use self::descriptor_utils::Writer;
 #[cfg(feature = "gpu")]
 pub use self::gpu::DisplayBackend;
 #[cfg(feature = "gpu")]
+pub use self::gpu::DisplayTapBackend;
+#[cfg(feature = "gpu")]
 pub use self::gpu::Gpu;
 #[cfg(feature = "gpu")]
 pub use self::gpu::GpuDisplayMode;

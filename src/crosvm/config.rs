@@ -149,11 +149,12 @@ pub struct CpuOptions {
 ///
 /// A screen is whoever is producing pictures, and the simplefb device and the virtio-gpu device
 /// are two parallel display devices each providing one -- not two sources contending for a single
-/// output. An exporter binds to exactly one screen, and a screen carries at most one exporter.
-/// There is deliberately no "both" and no "any": mirroring is a non-goal, and letting the VMM pick
-/// for the user is what produced the silent race this replaces, where a VNC server and an Android
-/// display service configured together left the app's Surface waiting forever on a binder that was
-/// never registered.
+/// output. An exporter binds to exactly one screen. A screen carries at most one presenter (the
+/// app's Surface, or the panel under KMS) and at most one network viewer (VNC or WebRTC); with both,
+/// the viewer mirrors what the presenter is given and never paces the guest. There is deliberately
+/// no "any": letting the VMM pick for the user is what produced the silent race this replaces,
+/// where a VNC server and an Android display service configured together left the app's Surface
+/// waiting forever on a binder that was never registered.
 #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayScreen {
@@ -2079,18 +2080,23 @@ fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
         }
     }
 
-    // One exporter per screen. Mirroring -- one screen feeding both a VNC server and the app's
-    // Surface -- is a deliberate non-goal, not a limitation waiting to be lifted: the choice was
-    // between making the existing "both configured" case mirror and making it an error, and this
-    // is the error. A screen with no exporter at all stays perfectly legal.
+    // Per screen: at most one presenter and at most one network viewer. With both, the viewer is
+    // a tap on the presenter's display (gpu-0 only so far: the simplefb bridge does not mirror
+    // yet, and the KMS takeover replaces the whole display chain, so neither takes a second
+    // exporter). A screen with no exporter at all stays perfectly legal.
     for screen in [DisplayScreen::Gpu0, DisplayScreen::Simplefb] {
-        let mut exporters: Vec<String> = Vec::new();
+        let mut presenters: Vec<String> = Vec::new();
+        let mut viewers: Vec<String> = Vec::new();
         #[cfg(feature = "vnc")]
         for vnc in cfg.vnc_server.iter().filter(|v| v.screen == Some(screen)) {
-            exporters.push(format!(
+            viewers.push(format!(
                 "`vnc-server` on port {}",
                 vnc.port.unwrap_or(DEFAULT_VNC_PORT)
             ));
+        }
+        #[cfg(feature = "webrtc")]
+        for webrtc in cfg.webrtc_server.iter().filter(|w| w.screen == Some(screen)) {
+            viewers.push(format!("`webrtc-server` on port {}", webrtc.effective_port()));
         }
         #[cfg(feature = "android_display")]
         for service in cfg
@@ -2098,24 +2104,49 @@ fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
             .iter()
             .filter(|s| s.screen == Some(screen))
         {
-            exporters.push(format!("`android-display-service` `{}`", service.name));
+            presenters.push(format!("`android-display-service` `{}`", service.name));
         }
-        #[cfg(feature = "webrtc")]
-        for webrtc in cfg.webrtc_server.iter().filter(|w| w.screen == Some(screen)) {
-            exporters.push(format!("`webrtc-server` on port {}", webrtc.effective_port()));
-        }
+        #[allow(unused_mut)]
+        let mut has_kms = false;
         #[cfg(feature = "kms_display")]
         if cfg.kms_display.as_ref().map(|k| k.screen) == Some(screen) {
-            exporters.push("`kms-display`".into());
+            presenters.push("`kms-display`".into());
+            has_kms = true;
         }
-        if exporters.len() > 1 {
+        if presenters.len() > 1 {
             return Err(format!(
-                "screen `{}` has {} exporters ({}); a screen drives at most one, and mirroring one \
-                 screen onto several exporters is not supported. Give each a `screen=` of its own.",
+                "screen `{}` has {} presenters ({}); a screen has at most one.",
                 screen.as_str(),
-                exporters.len(),
-                exporters.join(", "),
+                presenters.len(),
+                presenters.join(", "),
             ));
+        }
+        if viewers.len() > 1 {
+            return Err(format!(
+                "screen `{}` has {} network viewers ({}); a screen has at most one.",
+                screen.as_str(),
+                viewers.len(),
+                viewers.join(", "),
+            ));
+        }
+        if !presenters.is_empty() && !viewers.is_empty() {
+            let unsupported = if screen == DisplayScreen::Simplefb {
+                Some("the simplefb screen does not mirror yet")
+            } else if has_kms {
+                Some("`kms-display` takes the whole display and cannot be mirrored yet")
+            } else {
+                None
+            };
+            if let Some(why) = unsupported {
+                return Err(format!(
+                    "screen `{}` has a presenter ({}) and a network viewer ({}): {}. Give each a \
+                     `screen=` of its own.",
+                    screen.as_str(),
+                    presenters.join(", "),
+                    viewers.join(", "),
+                    why,
+                ));
+            }
         }
     }
 
@@ -4112,14 +4143,47 @@ mod tests {
         assert!(cfg.vnc_server_for(DisplayScreen::Simplefb).is_none());
     }
 
-    /// Both exporters, neither naming a screen, with a GPU: this used to start, with VNC taking
-    /// the display and the service never registering. It is now the one thing that changed.
+    /// A presenter and a network viewer on gpu-0: the viewer mirrors the presenter. Both are kept
+    /// and both resolve to the GPU screen.
     #[test]
     #[cfg(all(feature = "vnc", feature = "android_display", feature = "gpu"))]
-    fn display_exporter_rejects_two_on_one_screen() {
+    fn display_exporter_mirrors_presenter_and_viewer() {
+        let cfg = config_from_args(&[
+            "--gpu",
+            "",
+            "--vnc-server",
+            "port=5900",
+            "--android-display-service",
+            "droidvm_disp_1",
+            "/dev/null",
+        ]);
+        assert!(cfg.vnc_server_for(DisplayScreen::Gpu0).is_some());
+        assert!(cfg.android_display_service_for(DisplayScreen::Gpu0).is_some());
+    }
+
+    #[test]
+    #[cfg(all(feature = "webrtc", feature = "gpu"))]
+    fn display_exporter_rejects_two_viewers_on_one_screen() {
         let err = config_from_args_result(&[
             "--gpu",
             "",
+            "--vnc-server",
+            "port=5900",
+            "--webrtc-server",
+            "port=8080",
+            "/dev/null",
+        ])
+        .err()
+        .expect("expected the command line to be rejected");
+        assert!(err.contains("screen `gpu-0` has 2 network viewers"), "{}", err);
+    }
+
+    #[test]
+    #[cfg(all(feature = "vnc", feature = "android_display"))]
+    fn display_exporter_rejects_mirroring_simplefb() {
+        let err = config_from_args_result(&[
+            "--simplefb",
+            SIMPLEFB_ARG,
             "--vnc-server",
             "port=5900",
             "--android-display-service",
@@ -4128,8 +4192,7 @@ mod tests {
         ])
         .err()
         .expect("expected the command line to be rejected");
-        assert!(err.contains("screen `gpu-0` has 2 exporters"), "{}", err);
-        assert!(err.contains("at most one"), "{}", err);
+        assert!(err.contains("does not mirror yet"), "{}", err);
     }
 
     #[test]

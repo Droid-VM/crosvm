@@ -63,6 +63,7 @@ impl UnixGpuDisplayExt for GpuDisplay {
             event_devices: Default::default(),
             surfaces: Default::default(),
             dmabuf_import_capped: false,
+            mirror: Default::default(),
             wait_ctx,
         })
     }

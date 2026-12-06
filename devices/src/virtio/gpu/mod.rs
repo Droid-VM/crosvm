@@ -321,6 +321,7 @@ impl QueueReader for SharedQueueReader {
 /// Initializes the virtio_gpu state tracker.
 fn build(
     display_backends: &[DisplayBackend],
+    display_taps: &[DisplayTapBackend],
     display_params: Vec<GpuDisplayParameters>,
     display_event: Arc<AtomicBool>,
     rutabaga: Rutabaga,
@@ -383,6 +384,31 @@ fn build(
         info!("gpu: transport capped to cpu copy on this screen (transport-cap=cpu)");
         display.cap_transport_to_cpu();
     }
+
+    // The screen's further sinks, opened beside the one the chain chose. Opened here, before the
+    // display reaches `VirtioGpu` and any surface exists, because a tap only mirrors surfaces
+    // created after it was added. A tap that cannot listen stops the VM for the same reason the
+    // chain does; one that fails otherwise is reported and the screen goes on without it.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    for tap in display_taps {
+        match tap.backend.build() {
+            Ok(mut tap_display) => {
+                if tap.capped {
+                    tap_display.cap_transport_to_cpu();
+                }
+                if let Err(e) = display.add_tap(tap.backend.name(), tap_display) {
+                    error!("gpu: display tap {} could not be added: {}", tap.backend.name(), e);
+                }
+            }
+            Err(e @ GpuDisplayError::Listen(_)) => {
+                error!("{}: {}", tap.backend.name(), e);
+                return None;
+            }
+            Err(e) => error!("gpu: display tap {} failed to open: {}", tap.backend.name(), e),
+        }
+    }
+    #[cfg(windows)]
+    let _ = display_taps;
 
     // One line, and it names the outcome rather than the attempts. Landing on the stub is the
     // case worth spelling out: it is what a GPU device does when no exporter is bound to its
@@ -1440,6 +1466,7 @@ impl Worker {
         rutabaga_builder: RutabagaBuilder,
         rutabaga_server_descriptor: Option<RutabagaDescriptor>,
         display_backends: Vec<DisplayBackend>,
+        display_taps: Vec<DisplayTapBackend>,
         display_params: Vec<GpuDisplayParameters>,
         display_event: Arc<AtomicBool>,
         mapper: Arc<Mutex<Option<Box<dyn SharedMemoryMapper>>>>,
@@ -1467,6 +1494,7 @@ impl Worker {
         let rutabaga = rutabaga_builder.build(fence_handler, rutabaga_server_descriptor)?;
         let mut virtio_gpu = build(
             &display_backends,
+            &display_taps,
             display_params,
             display_event,
             rutabaga,
@@ -1970,6 +1998,16 @@ pub enum DisplayBackend {
     },
 }
 
+/// A display bound to the same screen as the device's own and fed every frame it is: a network
+/// viewer beside the presenter. See `GpuDisplay::add_tap`.
+#[derive(Clone)]
+pub struct DisplayTapBackend {
+    pub backend: DisplayBackend,
+    /// Whether this tap's binding capped its transport to a CPU copy. Per tap, because the ceiling
+    /// belongs to the binding, and the presenter's own is `Gpu::cap_transport_to_cpu`.
+    pub capped: bool,
+}
+
 impl DisplayBackend {
     /// What this entry is called when the chain reports which of them opened and which declined.
     ///
@@ -2090,6 +2128,8 @@ pub struct Gpu {
     worker_state: WorkerState,
     worker_thread: Option<WorkerThread<()>>,
     display_backends: Vec<DisplayBackend>,
+    /// Further sinks of this device's screen; see `set_display_taps`.
+    display_taps: Vec<DisplayTapBackend>,
     display_params: Vec<GpuDisplayParameters>,
     /// What the guest is told in `virtio_gpu_config.num_scanouts`. Zero means render-only.
     num_scanouts: u32,
@@ -2328,7 +2368,16 @@ impl Gpu {
             gpu_cgroup_path: gpu_cgroup_path.cloned(),
             snapshot_scratch_directory: gpu_parameters.snapshot_scratch_path.clone(),
             dmabuf_import_capped: false,
+            display_taps: Vec::new(),
         }
+    }
+
+    /// Binds further sinks to this device's screen beside the one `display_backends` opens: the
+    /// presenter paces the guest, these are fed the same frames and never hold it back.
+    ///
+    /// Must be called before the device is activated, which is when the displays are opened.
+    pub fn set_display_taps(&mut self, taps: Vec<DisplayTapBackend>) {
+        self.display_taps = taps;
     }
 
     /// Caps this device's screen to the CPU transport, for a binding configured
@@ -2363,6 +2412,7 @@ impl Gpu {
 
         let mut virtio_gpu = build(
             &self.display_backends,
+            &self.display_taps,
             self.display_params.clone(),
             self.display_event.clone(),
             rutabaga,
@@ -2417,6 +2467,7 @@ impl Gpu {
             .unwrap();
 
         let display_backends = self.display_backends.clone();
+        let display_taps = self.display_taps.clone();
         let display_params = self.display_params.clone();
         let display_event = self.display_event.clone();
         let event_devices = self.event_devices.take().expect("missing event_devices");
@@ -2467,6 +2518,7 @@ impl Gpu {
                 rutabaga_builder,
                 rutabaga_server_descriptor,
                 display_backends,
+                display_taps,
                 display_params,
                 display_event,
                 mapper,

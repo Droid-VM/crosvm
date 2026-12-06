@@ -48,6 +48,7 @@ mod gpu_display_wl;
 mod gpu_display_x;
 #[cfg(any(windows, feature = "x"))]
 mod keycode_converter;
+mod mirror;
 mod sys;
 #[cfg(feature = "vnc")]
 mod vnc_blit;
@@ -275,6 +276,8 @@ pub enum SurfaceType {
 pub enum DisplayEventToken {
     Display,
     EventDevice { event_device_id: u32 },
+    /// A tap's own display (see `GpuDisplay::add_tap`) has something to dispatch.
+    Tap { tap_index: u32 },
 }
 
 #[derive(Clone)]
@@ -789,6 +792,9 @@ pub struct GpuDisplay {
     /// `is_dmabuf_import_supported` and `import_resource`, which is what makes it impossible to
     /// route around: a producer that skips the probe still cannot get an import id.
     dmabuf_import_capped: bool,
+    /// Further sinks bound to this display's screen. Declared before `inner` so a tap's surfaces
+    /// and imports are gone before the presenter's context is.
+    mirror: mirror::DisplayMirror,
     wait_ctx: WaitContext<DisplayEventToken>,
     // `inner` must be after `surfaces` to ensure those objects are dropped before
     // the display context. The drop order for fields inside a struct is the order in which they
@@ -816,6 +822,7 @@ impl GpuDisplay {
                 event_devices: Default::default(),
                 surfaces: Default::default(),
                 dmabuf_import_capped: false,
+                mirror: Default::default(),
                 wait_ctx,
             })
         }
@@ -838,6 +845,7 @@ impl GpuDisplay {
                 event_devices: Default::default(),
                 surfaces: Default::default(),
                 dmabuf_import_capped: false,
+                mirror: Default::default(),
                 wait_ctx,
             })
         }
@@ -853,7 +861,8 @@ impl GpuDisplay {
         Ok(GpuDisplay {
             inner: Box::new(display), next_id: 1,
             event_devices: Default::default(), surfaces: Default::default(),
-            dmabuf_import_capped: false, wait_ctx,
+            dmabuf_import_capped: false,
+            mirror: Default::default(), wait_ctx,
         })
     }
 
@@ -868,6 +877,7 @@ impl GpuDisplay {
             event_devices: Default::default(),
             surfaces: Default::default(),
             dmabuf_import_capped: false,
+            mirror: Default::default(),
             wait_ctx,
         })
     }
@@ -905,6 +915,7 @@ impl GpuDisplay {
             event_devices: Default::default(),
             surfaces: Default::default(),
             dmabuf_import_capped: false,
+            mirror: Default::default(),
             wait_ctx,
         })
     }
@@ -952,6 +963,7 @@ impl GpuDisplay {
             event_devices: Default::default(),
             surfaces: Default::default(),
             dmabuf_import_capped: false,
+            mirror: Default::default(),
             wait_ctx,
         })
     }
@@ -1020,6 +1032,9 @@ impl GpuDisplay {
                     self.wait_ctx = WaitContext::new().unwrap();
                     return GpuDisplayResult::Err(GpuDisplayError::ConnectionBroken);
                 }
+                DisplayEventToken::Tap { tap_index } => {
+                    self.drop_tap(tap_index as usize, "its display hung up");
+                }
                 DisplayEventToken::EventDevice { event_device_id } => {
                     base::info!(
                         "Event device {} hungup, removing from display",
@@ -1053,6 +1068,9 @@ impl GpuDisplay {
                 DisplayEventToken::EventDevice { event_device_id } => {
                     self.handle_event_device(event_device_id)
                 }
+                DisplayEventToken::Tap { tap_index } => {
+                    self.dispatch_tap_events(tap_index as usize)
+                }
             }
         }
 
@@ -1085,16 +1103,31 @@ impl GpuDisplay {
 
         self.next_id += 1;
         self.surfaces.insert(new_surface_id, new_surface);
+        if self.mirror.is_active() {
+            self.mirror_create_surface(
+                new_surface_id,
+                parent_surface_id,
+                scanout_id,
+                display_params,
+                surf_type,
+            );
+        }
         Ok(new_surface_id)
     }
 
     /// Releases a previously created surface identified by the given handle.
     pub fn release_surface(&mut self, surface_id: u32) {
+        if self.mirror.is_active() {
+            self.mirror_release_surface(surface_id);
+        }
         self.surfaces.remove(&surface_id);
     }
 
     /// Gets a reference to an unused framebuffer for the identified surface.
     pub fn framebuffer(&mut self, surface_id: u32) -> Option<GpuDisplayFramebuffer> {
+        if self.mirror.is_active() {
+            return self.mirror_framebuffer(surface_id);
+        }
         let surface = self.surfaces.get_mut(&surface_id)?;
         surface.framebuffer()
     }
@@ -1118,6 +1151,9 @@ impl GpuDisplay {
     /// If the next buffer is in use, the memory returned from `framebuffer_memory` should not be
     /// written to.
     pub fn next_buffer_in_use(&self, surface_id: u32) -> bool {
+        if self.mirror.is_active() {
+            return self.mirror_next_buffer_in_use(surface_id);
+        }
         self.surfaces
             .get(&surface_id)
             .map(|s| s.next_buffer_in_use())
@@ -1127,6 +1163,9 @@ impl GpuDisplay {
     /// Changes the visible contents of the identified surface to the contents of the framebuffer
     /// last returned by `framebuffer_memory` for this surface.
     pub fn flip(&mut self, surface_id: u32) {
+        if self.mirror.is_active() {
+            return self.mirror_flip(surface_id);
+        }
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
             surface.flip()
         }
@@ -1149,14 +1188,25 @@ impl GpuDisplay {
     /// means "drop this frame", whether a surface has to be created first, what a missing
     /// framebuffer means. None of those are visible from here.
     pub fn present_frame(&mut self, surface_id: u32, frame: &ScanoutFrame) -> PresentOutcome {
+        if self.mirror.is_active() {
+            return self.mirror_present_frame(surface_id, frame);
+        }
+        self.present_frame_presenter(surface_id, frame)
+    }
+
+    /// `present_frame` on this display's own sink only, never its taps.
+    fn present_frame_presenter(&mut self, surface_id: u32, frame: &ScanoutFrame) -> PresentOutcome {
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            return PresentOutcome::NoFramebuffer;
+        };
         {
-            let fb = match self.framebuffer(surface_id) {
+            let fb = match surface.framebuffer() {
                 Some(fb) => fb,
                 None => return PresentOutcome::NoFramebuffer,
             };
             fb.copy_from_frame(frame);
         }
-        self.flip(surface_id);
+        surface.flip();
         PresentOutcome::Flipped
     }
 
@@ -1200,6 +1250,9 @@ impl GpuDisplay {
                 "dmabuf import is capped off on this display (transport-cap=cpu)"
             ));
         }
+        if self.mirror.is_active() {
+            return self.mirror_import_resource(surface_id, external_display_resource);
+        }
         let import_id = self.next_id;
 
         self.inner
@@ -1214,26 +1267,35 @@ impl GpuDisplay {
         // The cap answers first, and the backend is not asked at all: on the Android sink the
         // honest answer costs a Vulkan capability probe, and the point of the cap is that nothing
         // downstream is going to act on it.
-        !self.dmabuf_import_capped && self.inner.is_dmabuf_import_supported()
+        !self.dmabuf_import_capped
+            && self.inner.is_dmabuf_import_supported()
+            && self.mirror_is_dmabuf_import_supported()
     }
 
     /// Whether anything is currently positioned to see a frame. See `DisplayT::has_consumer`.
     pub fn has_consumer(&self) -> bool {
-        self.inner.has_consumer()
+        self.any_consumer()
     }
 
     /// See `DisplayT::consumer_generation`.
     pub fn consumer_generation(&self) -> u64 {
+        if self.mirror.is_active() {
+            return self.mirrored_consumer_generation();
+        }
         self.inner.consumer_generation()
     }
 
     /// Releases a previously imported resource identified by the given handle.
     pub fn release_import(&mut self, import_id: u32, surface_id: u32) {
+        if self.mirror.is_active() {
+            self.mirror_release_import(import_id, surface_id);
+        }
         self.inner.release_import(import_id, surface_id);
     }
 
     /// Commits any pending state for the identified surface.
     pub fn commit(&mut self, surface_id: u32) -> GpuDisplayResult<()> {
+        self.mirror_each_surface(surface_id, |d, s| d.commit(s));
         let surface = self
             .surfaces
             .get_mut(&surface_id)
@@ -1252,6 +1314,9 @@ impl GpuDisplay {
         release_timepoint: Option<SemaphoreTimepoint>,
         extra_info: Option<FlipToExtraInfo>,
     ) -> anyhow::Result<Waitable> {
+        if self.mirror.is_active() && !self.mirror_flip_to_taps(surface_id, import_id) {
+            return Self::skipped_presenter_flip();
+        }
         let surface = self
             .surfaces
             .get_mut(&surface_id)
@@ -1276,6 +1341,7 @@ impl GpuDisplay {
         surface_id: u32,
         mouse_mode: MouseMode,
     ) -> GpuDisplayResult<()> {
+        self.mirror_each_surface(surface_id, |d, s| d.set_mouse_mode(s, mouse_mode));
         let surface = self
             .surfaces
             .get_mut(&surface_id)
@@ -1289,6 +1355,7 @@ impl GpuDisplay {
     ///
     /// The change in position will not be visible until `commit` is called for the parent surface.
     pub fn set_position(&mut self, surface_id: u32, x: i32, y: i32) -> GpuDisplayResult<()> {
+        self.mirror_each_surface(surface_id, |d, s| d.set_position(s, x, y));
         let surface = self
             .surfaces
             .get_mut(&surface_id)
@@ -1300,6 +1367,7 @@ impl GpuDisplay {
 
     /// Sets the DRM FourCC describing CPU fallback framebuffer contents.
     pub fn set_buffer_fourcc(&mut self, surface_id: u32, fourcc: u32) -> GpuDisplayResult<()> {
+        self.mirror_each_surface(surface_id, |d, s| d.set_buffer_fourcc(s, fourcc));
         let surface = self
             .surfaces
             .get_mut(&surface_id)
@@ -1317,6 +1385,7 @@ impl GpuDisplay {
         hot_x: u32,
         hot_y: u32,
     ) -> GpuDisplayResult<()> {
+        self.mirror_each_surface(surface_id, |d, s| d.set_cursor_hotspot(s, hot_x, hot_y));
         let surface = self
             .surfaces
             .get_mut(&surface_id)
@@ -1328,6 +1397,7 @@ impl GpuDisplay {
 
     /// See `GpuDisplaySurface::set_cursor_visible`.
     pub fn set_cursor_visible(&mut self, surface_id: u32, visible: bool) -> GpuDisplayResult<()> {
+        self.mirror_each_surface(surface_id, |d, s| d.set_cursor_visible(s, visible));
         let surface = self
             .surfaces
             .get_mut(&surface_id)
