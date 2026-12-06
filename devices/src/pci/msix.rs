@@ -56,6 +56,9 @@ impl MsixTableEntry {
 struct IrqfdGsi {
     irqfd: Event,
     gsi: u32,
+    /// The event allocated for this vector; `irqfd` may be swapped for an MBI SPI's line by
+    /// add_msi_route and must fall back to this when the message stops naming one.
+    own: Option<Event>,
 }
 
 /// Wrapper over MSI-X Capability Structure and MSI-X Tables
@@ -315,11 +318,13 @@ impl MsixConfig {
             return Err(MsixError::AllocateOneMsi(e));
         };
 
+        let irqfd = match request {
+            VmIrqRequest::AllocateOneMsiAtGsi { irqfd, .. } => irqfd,
+            _ => unreachable!(),
+        };
         self.irq_vec[index] = Some(IrqfdGsi {
-            irqfd: match request {
-                VmIrqRequest::AllocateOneMsiAtGsi { irqfd, .. } => irqfd,
-                _ => unreachable!(),
-            },
+            own: irqfd.try_clone().ok(),
+            irqfd,
             gsi,
         });
         self.add_msi_route(index as u16, gsi)?;
@@ -381,7 +386,15 @@ impl MsixConfig {
                     irq.irqfd = event;
                 }
             }
-            _ => {}
+            _ => {
+                // No MBI line for this message: signal the vector's own event again rather
+                // than the SPI an earlier message named.
+                if let Some(irq) = self.irq_vec.get_mut(index as usize).and_then(Option::as_mut) {
+                    if let Some(own) = irq.own.as_ref().and_then(|e| e.try_clone().ok()) {
+                        irq.irqfd = own;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -397,8 +410,17 @@ impl MsixConfig {
     // Use a new MSI-X vector
     // Create a new eventfd and bind them to a new msi
     fn msix_enable_one(&mut self, index: usize) -> MsixResult<()> {
-        if self.irq_vec[index].is_some()
-            || !self.enabled()
+        // The vector outlives a disable, and table writes made while MSI-X was off did not
+        // reach the route: a guest that takes over from another one (a kexec'd kernel, an OS
+        // started after a loader that used MSI-X) programs the table first and enables after.
+        // Route the vector to what the table names now.
+        if let Some(gsi) = self.irq_vec[index].as_ref().map(|irq| irq.gsi) {
+            if self.enabled() && !self.masked() && !self.table_masked(index) {
+                self.add_msi_route(index as u16, gsi)?;
+            }
+            return Ok(());
+        }
+        if !self.enabled()
             || self.masked()
             || self.table_masked(index)
         {
@@ -423,11 +445,13 @@ impl MsixConfig {
             VmIrqResponse::Err(e) => return Err(MsixError::AllocateOneMsi(e)),
             _ => unreachable!(),
         };
+        let irqfd = match request {
+            VmIrqRequest::AllocateOneMsi { irqfd, .. } => irqfd,
+            _ => unreachable!(),
+        };
         self.irq_vec[index] = Some(IrqfdGsi {
-            irqfd: match request {
-                VmIrqRequest::AllocateOneMsi { irqfd, .. } => irqfd,
-                _ => unreachable!(),
-            },
+            own: irqfd.try_clone().ok(),
+            irqfd,
             gsi: irq_num,
         });
 
@@ -923,10 +947,12 @@ mod tests {
             Some(IrqfdGsi {
                 gsi: 10,
                 irqfd: Event::new().unwrap(),
+                own: None,
             }),
             Some(IrqfdGsi {
                 gsi: 20,
                 irqfd: Event::new().unwrap(),
+                own: None,
             }),
         ];
 
@@ -984,10 +1010,12 @@ mod tests {
             Some(IrqfdGsi {
                 gsi: 10,
                 irqfd: Event::new().unwrap(),
+                own: None,
             }),
             Some(IrqfdGsi {
                 gsi: 20,
                 irqfd: Event::new().unwrap(),
+                own: None,
             }),
         ];
 
