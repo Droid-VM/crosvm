@@ -799,7 +799,7 @@ fn crosvm_main<I: IntoIterator<Item = String>>(args: I) -> Result<CommandStatus>
 
     let mut log_config = LogConfig {
         log_args: LogArgs {
-            filter: args.log_level,
+            filter: std::env::var("CROSVM_LOG_LEVEL").unwrap_or(args.log_level),
             proc_name: args.syslog_tag.unwrap_or("crosvm".to_string()),
             syslog: !args.no_syslog,
             ..Default::default()
