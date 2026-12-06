@@ -100,6 +100,8 @@ void vnc_server_offer_frame(vnc_server_t* server, const uint8_t* clean, uint32_t
                             int cx, int cy, int visible, int full,
                             void* gpu_blit_ctx, int64_t gpu_import_id);
 void vnc_server_set_input_event_fd(vnc_server_t* server, int fd);
+/* Writes the input event fd without queueing an event: a consumer arrived. */
+void vnc_server_wake(vnc_server_t* server);
 int vnc_server_poll_input_event(vnc_server_t* server, struct vnc_input_event* out);
 
 /* The H.264 broadcaster (vnc_h264_rfb.h), which this server carries but does not own.

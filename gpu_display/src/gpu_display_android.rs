@@ -348,24 +348,47 @@ impl GpuDisplaySurface for AndroidSurface {
     }
 }
 
-/// Optional native hook exported by `libcrosvm_android_display_client` to register an eventfd
-/// signaled whenever a display Surface attaches (or `-1` to unregister on drop).
+/// Optional native hooks exported by `libcrosvm_android_display_client`:
+/// - `android_display_set_consumer_event` (or legacy `android_display_set_consumer_eventfd`) to
+///   register an eventfd signaled whenever a display Surface attaches or redraws (or `-1` on drop);
+/// - `android_display_consumer_generation` to query the native consumer generation counter.
+/// Resolved dynamically via `dlsym` so crosvm stays link-compatible with both older and newer
+/// `libcrosvm_android_display_client` builds.
 type SetConsumerEventFdFn = unsafe extern "C" fn(*mut AndroidDisplayContext, c_int);
+type ConsumerGenerationFn = unsafe extern "C" fn(*mut AndroidDisplayContext) -> u64;
 
 fn resolve_set_consumer_eventfd() -> Option<SetConsumerEventFdFn> {
+    for name in [
+        b"android_display_set_consumer_event\0".as_slice(),
+        b"android_display_set_consumer_eventfd\0".as_slice(),
+    ] {
+        // SAFETY: `dlsym` on `RTLD_DEFAULT` with a NUL-terminated symbol name returns either NULL
+        // or the matching C function pointer.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const c_char) };
+        if !sym.is_null() {
+            // SAFETY: symbol matches the C ABI of `android_display_set_consumer_event(fd)`.
+            return Some(unsafe {
+                std::mem::transmute::<*mut libc::c_void, SetConsumerEventFdFn>(sym)
+            });
+        }
+    }
+    None
+}
+
+fn resolve_consumer_generation() -> Option<ConsumerGenerationFn> {
     // SAFETY: `dlsym` on `RTLD_DEFAULT` with a NUL-terminated symbol name returns either NULL or
     // the matching C function pointer.
     let sym = unsafe {
         libc::dlsym(
             libc::RTLD_DEFAULT,
-            b"android_display_set_consumer_eventfd\0".as_ptr() as *const c_char,
+            b"android_display_consumer_generation\0".as_ptr() as *const c_char,
         )
     };
     if sym.is_null() {
         None
     } else {
-        // SAFETY: symbol matches the C ABI of `android_display_set_consumer_eventfd`.
-        Some(unsafe { std::mem::transmute::<*mut libc::c_void, SetConsumerEventFdFn>(sym) })
+        // SAFETY: symbol matches the C ABI of `android_display_consumer_generation`.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, ConsumerGenerationFn>(sym) })
     }
 }
 
@@ -373,11 +396,11 @@ pub struct DisplayAndroid {
     context: Rc<AndroidDisplayContextWrapper>,
     imports: Rc<RefCell<BTreeMap<u32, i64>>>,
     surfaces: BTreeMap<u32, NonNull<AndroidDisplaySurface>>,
-    /// Signaled via `android_display_set_consumer_eventfd` (when supported by the native display
-    /// client) whenever a SurfaceView attaches, waking the virtio-gpu worker's `wait_ctx` without
-    /// polling.
+    /// Written by the native side when the app attaches a scanout Surface or redraws its saved
+    /// frame; drained in `flush`.
     event: Event,
     set_consumer_eventfd: Option<SetConsumerEventFdFn>,
+    consumer_generation_fn: Option<ConsumerGenerationFn>,
     consumer_generation: AtomicU64,
 }
 
@@ -396,12 +419,14 @@ impl DisplayAndroid {
             // SAFETY: `context` is valid and `event` outlives the registration (unregistered in Drop).
             unsafe { register_fn(context.0.as_ptr(), event.as_raw_descriptor()) };
         }
+        let consumer_generation_fn = resolve_consumer_generation();
         Ok(DisplayAndroid {
             context: context.into(),
             imports: Rc::new(RefCell::new(BTreeMap::new())),
             surfaces: BTreeMap::new(),
             event,
             set_consumer_eventfd,
+            consumer_generation_fn,
             consumer_generation: AtomicU64::new(0),
         })
     }
@@ -425,14 +450,12 @@ impl Drop for DisplayAndroid {
 }
 
 impl DisplayT for DisplayAndroid {
+    /// Runs first on every wakeup of this display's event. The only thing that writes it is the app
+    /// attaching a Surface; reading it here is what keeps a level-triggered wait from spinning.
     fn flush(&self) {
         if let Ok(EventWaitResult::Signaled) = self.event.wait_timeout(Duration::ZERO) {
             self.consumer_generation.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn consumer_generation(&self) -> u64 {
-        self.consumer_generation.load(Ordering::Relaxed)
     }
     fn is_dmabuf_import_supported(&mut self) -> bool {
         // SAFETY: context is a live opaque handle owned by this DisplayAndroid.
@@ -449,10 +472,23 @@ impl DisplayT for DisplayAndroid {
     /// `simplefb_display_loop`, and it is only safe there for the same reason: a frame may be
     /// skipped on a `false` where the producer is a timer that will offer the next one anyway, so a
     /// consumer that comes back is picked up on the following tick. A producer driven by the guest
-    /// (virtio-gpu's flush) never gets a second chance at a dropped frame and must not gate on this.
+    /// (virtio-gpu's flush) gets no next tick: it may gate on this only because a consumer arriving
+    /// now writes this display's event (`android_display_set_consumer_event`) and moves
+    /// `consumer_generation`, which is what makes it present the current frame again.
     fn has_consumer(&self) -> bool {
         // SAFETY: context is a live opaque handle owned by this DisplayAndroid.
         unsafe { android_display_has_consumer(self.context.0.as_ptr()) }
+    }
+
+    /// Moves on every Surface attach and saved-frame redraw. The latter matters: the redraw puts a
+    /// possibly stale frame up, and the producer has to present the current one over it.
+    fn consumer_generation(&self) -> u64 {
+        if let Some(gen_fn) = self.consumer_generation_fn {
+            // SAFETY: context is a live opaque handle owned by this DisplayAndroid.
+            unsafe { gen_fn(self.context.0.as_ptr()) }
+        } else {
+            self.consumer_generation.load(Ordering::Relaxed)
+        }
     }
 
     fn create_surface(

@@ -100,6 +100,11 @@ impl DisplayStub {
 }
 
 impl DisplayT for DisplayStub {
+    /// Nothing ever sees a stub's frames, so a producer that asks may skip building them.
+    fn has_consumer(&self) -> bool {
+        false
+    }
+
     fn create_surface(
         &mut self,
         parent_surface_id: Option<u32>,
