@@ -42,7 +42,7 @@ use crate::pci::pci_device::PciDevice;
 use crate::pci::PciAddress;
 use crate::pci::PciBarIndex;
 use crate::pci::PciId;
-use crate::pci::PCI_VENDOR_ID_INTEL;
+use crate::pci::PCI_VENDOR_ID_QUALCOMM;
 use crate::Bus;
 use crate::BusAccessInfo;
 use crate::BusDevice;
@@ -162,7 +162,7 @@ pub struct PciRoot {
     pci_mmio_state: PciRootMmioState,
 }
 
-const PCI_DEVICE_ID_INTEL_82441: u16 = 0x1237;
+const PCI_DEVICE_ID_QUALCOMM_HOST_BRIDGE: u16 = 0x0113;
 const PCIE_XBAR_BASE_ADDR: usize = 24;
 
 /// Used to serialize relevant information to PciRoot
@@ -210,15 +210,15 @@ impl PciRoot {
             root_bus,
             root_configuration: PciRootConfiguration {
                 config: PciConfiguration::new(
-                    PCI_VENDOR_ID_INTEL,
-                    PCI_DEVICE_ID_INTEL_82441,
+                    PCI_VENDOR_ID_QUALCOMM,
+                    PCI_DEVICE_ID_QUALCOMM_HOST_BRIDGE,
                     PciClassCode::BridgeDevice,
                     &PciBridgeSubclass::HostBridge,
                     None,
                     PciHeaderType::Device,
-                    0,
-                    0,
-                    0,
+                    PCI_VENDOR_ID_QUALCOMM,
+                    PCI_DEVICE_ID_QUALCOMM_HOST_BRIDGE,
+                    0x01,
                 ),
             },
             devices: BTreeMap::new(),
@@ -700,7 +700,7 @@ impl BusDevice for PciConfigIo {
     }
 
     fn device_id(&self) -> DeviceId {
-        PciId::new(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82441).into()
+        PciId::new(PCI_VENDOR_ID_QUALCOMM, PCI_DEVICE_ID_QUALCOMM_HOST_BRIDGE).into()
     }
 
     fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
@@ -824,7 +824,7 @@ impl BusDevice for PciConfigMmio {
     }
 
     fn device_id(&self) -> DeviceId {
-        PciId::new(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82441).into()
+        PciId::new(PCI_VENDOR_ID_QUALCOMM, PCI_DEVICE_ID_QUALCOMM_HOST_BRIDGE).into()
     }
 
     fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
@@ -923,7 +923,7 @@ impl BusDevice for PciVirtualConfigMmio {
     }
 
     fn device_id(&self) -> DeviceId {
-        PciId::new(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82441).into()
+        PciId::new(PCI_VENDOR_ID_QUALCOMM, PCI_DEVICE_ID_QUALCOMM_HOST_BRIDGE).into()
     }
 
     fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {

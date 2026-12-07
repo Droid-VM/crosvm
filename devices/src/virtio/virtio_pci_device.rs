@@ -274,8 +274,8 @@ const CAPABILITY_BAR_SIZE: u64 = 0x8000;
 
 const NOTIFY_OFF_MULTIPLIER: u32 = 4; // A dword per notification address.
 
-const VIRTIO_PCI_VENDOR_ID: u16 = 0x1af4;
-const VIRTIO_PCI_DEVICE_ID_BASE: u16 = 0x1040; // Add to device type to get device ID.
+const VIRTIO_PCI_VENDOR_ID: u16 = 0x17cb;
+const VIRTIO_PCI_DEVICE_ID_BASE: u16 = 0x8640; // Add to device type to get device ID.
 const VIRTIO_PCI_REVISION_ID: u8 = 1;
 
 const CAPABILITIES_BAR_NUM: usize = 0;

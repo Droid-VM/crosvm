@@ -135,22 +135,21 @@ impl XhciController {
         msi_tube: Tube,
     ) -> Self {
         let mut config_regs = PciConfiguration::new(
-            // QEMU's xHCI ID lets generic drivers bind without Fresco Logic's
-            // XHCI_BROKEN_MSI quirk or Windows' FL1400 ExcludeID.
-            0x1b36,
-            0x000d,
+            // Qualcomm USB 3.0 xHCI PCI ID; inbox usbxhci.inf binds via class CC_0C0330.
+            0x17cb,
+            0x0114,
             PciClassCode::SerialBusController,
             &PciSerialBusSubClass::Usb,
             Some(&UsbControllerProgrammingInterface::Usb3HostController),
             PciHeaderType::Device,
-            0,
-            0,
-            0,
+            0x17cb,
+            0x0114,
+            0x01,
         );
         let msix = Arc::new(Mutex::new(MsixConfig::new(
             u16::from(MAX_INTERRUPTER),
             msi_tube,
-            0x000d_1b36,
+            0x0114_17cb,
             "xhci controller".to_owned(),
         )));
         config_regs

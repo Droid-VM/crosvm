@@ -442,7 +442,7 @@ mod tests {
                 _ => panic!("expected MBI route"),
             }
         });
-        let msix = Arc::new(Mutex::new(MsixConfig::new(1, device, 0x000d_1b36, "xhci".into())));
+        let msix = Arc::new(Mutex::new(MsixConfig::new(1, device, 0x0114_17cb, "xhci".into())));
         {
             let mut config = msix.lock();
             config.write_msix_table(0, &0x0800_0040u64.to_le_bytes());
