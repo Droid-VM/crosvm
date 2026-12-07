@@ -637,7 +637,8 @@ fn open_aaudio_stream(open: &OpenParams) -> Result<*mut AAudioStream, BoxError> 
             return Err(Box::new(AAudioError::StreamBuilderCreation));
         }
         AAudioStreamBuilder_setDirection(builder, open.direction as u32);
-        AAudioStreamBuilder_setBufferCapacityInFrames(builder, open.buffer_size as i32 * 2);
+        let cap_periods = if open.ring.is_some() { OUTPUT_RING_PERIODS } else { 2 };
+        AAudioStreamBuilder_setBufferCapacityInFrames(builder, (open.buffer_size * cap_periods) as i32);
         if let Some(ring) = &open.ring {
             let user = Arc::as_ptr(ring) as *mut c_void;
             AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
@@ -662,6 +663,9 @@ fn open_aaudio_stream(open: &OpenParams) -> Result<*mut AAudioStream, BoxError> 
                 apply_attr(attrs, "preset", input_preset_from_name, |v| {
                     AAudioStreamBuilder_setInputPreset(builder, v)
                 });
+                apply_attr(attrs, "latency", performance_mode_from_name, |v| {
+                    AAudioStreamBuilder_setPerformanceMode(builder, v)
+                });
                 apply_attr(attrs, "performance", performance_mode_from_name, |v| {
                     AAudioStreamBuilder_setPerformanceMode(builder, v)
                 });
@@ -672,6 +676,9 @@ fn open_aaudio_stream(open: &OpenParams) -> Result<*mut AAudioStream, BoxError> 
                 });
                 apply_attr(attrs, "content", content_type_from_name, |v| {
                     AAudioStreamBuilder_setContentType(builder, v)
+                });
+                apply_attr(attrs, "latency", performance_mode_from_name, |v| {
+                    AAudioStreamBuilder_setPerformanceMode(builder, v)
                 });
                 apply_attr(attrs, "performance", performance_mode_from_name, |v| {
                     AAudioStreamBuilder_setPerformanceMode(builder, v)
@@ -721,8 +728,8 @@ fn open_aaudio_stream(open: &OpenParams) -> Result<*mut AAudioStream, BoxError> 
             )
         };
         base::info!(
-            "host audio output: performance mode {} (12 is low latency), burst {} frames, \
-             buffer {} frames, ring {} frames",
+            "host audio output: performance mode {} (10=none, 11=power_saving, 12=low_latency), \
+             burst {} frames, buffer {} frames, ring {} frames",
             mode, burst, size, open.buffer_size * OUTPUT_RING_PERIODS
         );
     }
