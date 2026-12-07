@@ -133,8 +133,8 @@ pub struct DiskOption {
     /// Number of entries in each of this device's virtqueues. Must be a power of two.
     /// Falls back to the device's built-in default when unset.
     ///
-    /// This device does not implement VIRTIO_RING_F_INDIRECT_DESC (see get_seg_max), so a
-    /// request's whole descriptor chain occupies the ring. The queue size therefore bounds
+    /// A guest that does not use VIRTIO_RING_F_INDIRECT_DESC (offered on the split queue)
+    /// puts a request's whole descriptor chain in the ring. The queue size then bounds
     /// both seg_max and how many bytes a guest can keep in flight: a queue depth of d with
     /// s data segments per request needs d*(s+2) descriptors. Raising it helps a guest that
     /// splits transfers into per-page segments -- Windows viostor is capped near 1MB
