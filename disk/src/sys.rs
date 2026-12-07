@@ -15,3 +15,5 @@ cfg_if::cfg_if! {
 pub(crate) use platform::apply_raw_disk_file_options;
 pub(crate) use platform::open_raw_disk_image;
 pub(crate) use platform::read_from_disk;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub use platform::buffer_direct_writes;

@@ -35,6 +35,8 @@ pub use qcow::QcowFile;
 #[cfg(feature = "qcow")]
 pub use qcow::QCOW_MAGIC;
 mod sys;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub use sys::buffer_direct_writes;
 
 #[cfg(feature = "composite-disk")]
 mod composite;
@@ -433,6 +435,9 @@ pub struct SingleFileDisk {
     // back dirty ones first.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     buffered: Option<IoSource<File>>,
+    // Writes go to `buffered` whatever their alignment (`buffer_direct_writes`).
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    buffered_writes: bool,
 }
 
 /// Alignment O_DIRECT needs on Android's /data (f2fs, fscrypt with inline encryption): file
@@ -540,7 +545,15 @@ impl AsyncDisk for SingleFileDisk {
         mem: Arc<dyn BackingMemory + Send + Sync>,
         mem_offsets: cros_async::MemRegionIter<'a>,
     ) -> Result<usize> {
-        self.source_for(file_offset, &*mem, &mem_offsets)
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let source = if self.buffered_writes {
+            self.buffered_source()
+        } else {
+            self.source_for(file_offset, &*mem, &mem_offsets)
+        };
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        let source = self.source_for(file_offset, &*mem, &mem_offsets);
+        source
             .write_from_mem(Some(file_offset), mem, mem_offsets)
             .await
             .map_err(Error::WriteFromMem)

@@ -7,6 +7,7 @@ use std::cmp::min;
 
 use anyhow::Context;
 use base::unix::iov_max;
+use base::AsRawDescriptors;
 use cros_async::Executor;
 use disk::DiskFile;
 
@@ -25,7 +26,7 @@ pub fn get_seg_max(queue_size: u16) -> u32 {
 impl DiskOption {
     /// Open the specified disk file.
     pub fn open(&self) -> anyhow::Result<Box<dyn DiskFile>> {
-        disk::open_disk_file(disk::DiskFileParams {
+        let disk = disk::open_disk_file(disk::DiskFileParams {
             path: self.path.clone(),
             is_read_only: self.read_only,
             is_sparse_file: self.sparse,
@@ -34,7 +35,13 @@ impl DiskOption {
             lock: self.lock,
             depth: 0,
         })
-        .context("open_disk_file failed")
+        .context("open_disk_file failed")?;
+        if self.direct && !self.direct_write {
+            for fd in disk.as_raw_descriptors() {
+                disk::buffer_direct_writes(fd);
+            }
+        }
+        Ok(disk)
     }
 }
 
