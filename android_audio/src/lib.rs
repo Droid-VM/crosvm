@@ -226,7 +226,8 @@ extern "C" fn output_data_callback(
     out[from_a..n].copy_from_slice(&b[..n - from_a]);
     state.data.drain(..n);
     if state.primed {
-        state.debt += want - n;
+        let max_debt = state.capacity / OUTPUT_RING_PERIODS;
+        state.debt = (state.debt + (want - n)).min(max_debt);
     }
     drop(state);
     out[n..].fill(0);
@@ -501,6 +502,16 @@ fn input_preset_from_name(name: &str) -> Option<i32> {
     })
 }
 
+/// `aaudio_performance_mode_t`.
+fn performance_mode_from_name(name: &str) -> Option<i32> {
+    Some(match name {
+        "none" => 10,
+        "power_saving" => 11,
+        "low_latency" => 12,
+        _ => return None,
+    })
+}
+
 /// Applies one named attribute, saying so when the name is not one we know rather than quietly
 /// leaving the platform's default in place: a setting that was typed and ignored is worse than
 /// one that was never offered.
@@ -651,6 +662,9 @@ fn open_aaudio_stream(open: &OpenParams) -> Result<*mut AAudioStream, BoxError> 
                 apply_attr(attrs, "preset", input_preset_from_name, |v| {
                     AAudioStreamBuilder_setInputPreset(builder, v)
                 });
+                apply_attr(attrs, "performance", performance_mode_from_name, |v| {
+                    AAudioStreamBuilder_setPerformanceMode(builder, v)
+                });
             }
             AndroidAudioStreamDirection::Output => {
                 apply_attr(attrs, "usage", usage_from_name, |v| {
@@ -658,6 +672,9 @@ fn open_aaudio_stream(open: &OpenParams) -> Result<*mut AAudioStream, BoxError> 
                 });
                 apply_attr(attrs, "content", content_type_from_name, |v| {
                     AAudioStreamBuilder_setContentType(builder, v)
+                });
+                apply_attr(attrs, "performance", performance_mode_from_name, |v| {
+                    AAudioStreamBuilder_setPerformanceMode(builder, v)
                 });
             }
         }
