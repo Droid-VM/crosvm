@@ -23,6 +23,7 @@ use zerocopy::KnownLayout;
 use crate::virtio::descriptor_chain::Descriptor;
 use crate::virtio::descriptor_chain::DescriptorAccess;
 use crate::virtio::descriptor_chain::DescriptorChainIter;
+use crate::virtio::descriptor_chain::VIRTQ_DESC_F_INDIRECT;
 use crate::virtio::descriptor_chain::VIRTQ_DESC_F_NEXT;
 use crate::virtio::descriptor_chain::VIRTQ_DESC_F_WRITE;
 
@@ -56,6 +57,10 @@ pub struct SplitDescriptorChain<'m> {
 
     mem: &'m GuestMemory,
     desc_table: GuestAddress,
+
+    /// Set once the chain has moved into an indirect descriptor table: `desc_table` and
+    /// `queue_size` then describe that table, and `count` restarts for its loop check.
+    indirect: bool,
 }
 
 impl<'m> SplitDescriptorChain<'m> {
@@ -79,6 +84,7 @@ impl<'m> SplitDescriptorChain<'m> {
             queue_size,
             mem,
             desc_table,
+            indirect: false,
         }
     }
 }
@@ -118,6 +124,28 @@ impl DescriptorChainIter for SplitDescriptorChain<'_> {
         let next: u16 = desc.next.into();
 
         trace!("{index:5}: addr={address:#016x} len={len:#08x} flags={flags:#x}");
+
+        if flags & VIRTQ_DESC_F_INDIRECT != 0 {
+            // VIRTIO 1.x 2.7.5.3: the descriptor points to a table of `len / 16` descriptors
+            // that holds the whole chain; it must be the only descriptor in the ring, and a
+            // table must not contain another indirect descriptor.
+            if self.indirect {
+                bail!("nested indirect descriptor {index}");
+            }
+            if flags & (VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE) != 0 {
+                bail!("indirect descriptor {index} with flags {flags:#x}");
+            }
+            if len == 0 || len % 16 != 0 || len / 16 > u32::from(u16::MAX) {
+                bail!("invalid indirect table length {len:#x} in descriptor {index}");
+            }
+            trace!("{index:5}: indirect table addr={address:#016x} entries={}", len / 16);
+            self.indirect = true;
+            self.desc_table = GuestAddress(address);
+            self.queue_size = (len / 16) as u16;
+            self.index = Some(0);
+            self.count = 0;
+            return self.next();
+        }
 
         let unexpected_flags = flags & !(VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT);
         if unexpected_flags != 0 {

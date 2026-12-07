@@ -22,6 +22,8 @@ use crate::virtio::descriptor_utils::Writer;
 pub const VIRTQ_DESC_F_NEXT: u16 = 0x1;
 /// Virtio flag indicating descriptor is write-only
 pub const VIRTQ_DESC_F_WRITE: u16 = 0x2;
+/// Virtio flag indicating the descriptor points to a table of descriptors (split queue only)
+pub const VIRTQ_DESC_F_INDIRECT: u16 = 0x4;
 
 /// Packed virtqueue flags
 pub const VIRTQ_DESC_F_AVAIL: u16 = 0x80;
