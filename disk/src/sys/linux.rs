@@ -6,7 +6,10 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
+use std::os::fd::RawFd;
+use std::sync::Mutex;
 
 use cros_async::Executor;
 
@@ -58,6 +61,33 @@ pub fn read_from_disk(
     file.read_exact(buf).map_err(Error::ReadingHeader)
 }
 
+/// Files (device, inode) opened with O_DIRECT whose writes still go through the page cache:
+/// `direct=true,direct-write=false` on a block device, see `buffer_direct_writes`.
+static BUFFERED_WRITES: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+
+fn file_id(fd: RawFd) -> Option<(u64, u64)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat64>::zeroed();
+    // SAFETY: fstat64 only writes the stat buffer, which is large enough.
+    if unsafe { libc::fstat64(fd, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: fstat64 succeeded and initialized it.
+    let st = unsafe { st.assume_init() };
+    Some((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// Make the O_DIRECT disk image behind `fd` keep O_DIRECT for reads only: writes go through the
+/// page cache and become durable when the guest flushes (fdatasync), like QEMU's cache=writeback.
+/// Direct writes buy no durability over that (the device has a volatile cache either way; on
+/// Android /data is even mounted fsync_mode=nobarrier) and wait for the medium, which made 4 KiB
+/// random writes 2.7x slower. Direct reads stay coherent: the kernel writes back dirty pages of the
+/// range first. Must be called before the disk is converted with `to_async_disk`.
+pub fn buffer_direct_writes(fd: RawFd) {
+    if let Some(id) = file_id(fd) {
+        BUFFERED_WRITES.lock().unwrap().insert(id);
+    }
+}
+
 /// For a disk opened with O_DIRECT, the same file opened again without it. Reopening through
 /// /proc/self/fd gives a new open file description; a dup would share the O_DIRECT flag.
 fn buffered_companion(disk: &File) -> Result<Option<File>> {
@@ -85,12 +115,16 @@ impl SingleFileDisk {
             Some(file) => Some(ex.async_from(file).map_err(Error::CreateSingleFileDisk)?),
             None => None,
         };
+        let buffered_writes = buffered.is_some()
+            && file_id(disk.as_raw_fd())
+                .map_or(false, |id| BUFFERED_WRITES.lock().unwrap().contains(&id));
         ex.async_from(disk)
             .map_err(Error::CreateSingleFileDisk)
             .map(|inner| SingleFileDisk {
                 inner,
                 is_block_device_file,
                 buffered,
+                buffered_writes,
             })
     }
 }

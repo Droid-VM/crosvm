@@ -25,6 +25,9 @@ fn block_option_sparse_default() -> bool {
 fn block_option_lock_default() -> bool {
     true
 }
+fn block_option_direct_write_default() -> bool {
+    true
+}
 fn block_option_block_size_default() -> u32 {
     512
 }
@@ -96,6 +99,11 @@ pub struct DiskOption {
     // camel_case variant allowed for backward compatibility.
     #[serde(default, alias = "o_direct")]
     pub direct: bool,
+    /// With `direct`: whether writes use O_DIRECT too (default). `direct-write=false` keeps
+    /// O_DIRECT for reads only and sends writes through the host page cache; they become durable
+    /// when the guest flushes, as with QEMU cache=writeback (Linux hosts).
+    #[serde(default = "block_option_direct_write_default")]
+    pub direct_write: bool,
     /// Whether to lock the disk files. Uses flock on Unix and FILE_SHARE_* flags on Windows.
     #[serde(default = "block_option_lock_default")]
     pub lock: bool,
@@ -159,6 +167,7 @@ impl Default for DiskOption {
             root: false,
             sparse: block_option_sparse_default(),
             direct: false,
+            direct_write: block_option_direct_write_default(),
             lock: block_option_lock_default(),
             block_size: block_option_block_size_default(),
             id: None,
