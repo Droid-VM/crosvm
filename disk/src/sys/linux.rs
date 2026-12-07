@@ -58,15 +58,39 @@ pub fn read_from_disk(
     file.read_exact(buf).map_err(Error::ReadingHeader)
 }
 
+/// For a disk opened with O_DIRECT, the same file opened again without it. Reopening through
+/// /proc/self/fd gives a new open file description; a dup would share the O_DIRECT flag.
+fn buffered_companion(disk: &File) -> Result<Option<File>> {
+    // SAFETY: F_GETFL only reads the descriptor's status flags.
+    let flags = unsafe { libc::fcntl(disk.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_DIRECT == 0 {
+        return Ok(None);
+    }
+    let path = format!("/proc/self/fd/{}", disk.as_raw_fd());
+    let mut options = File::options();
+    options
+        .read(true)
+        .write(flags & libc::O_ACCMODE == libc::O_RDWR);
+    options
+        .open(&path)
+        .map(Some)
+        .map_err(|e| Error::OpenFile(path, base::Error::from(e)))
+}
+
 impl SingleFileDisk {
     pub fn new(disk: File, ex: &Executor) -> Result<Self> {
         let is_block_device_file =
             base::linux::is_block_file(&disk).map_err(Error::BlockDeviceNew)?;
+        let buffered = match buffered_companion(&disk)? {
+            Some(file) => Some(ex.async_from(file).map_err(Error::CreateSingleFileDisk)?),
+            None => None,
+        };
         ex.async_from(disk)
             .map_err(Error::CreateSingleFileDisk)
             .map(|inner| SingleFileDisk {
                 inner,
                 is_block_device_file,
+                buffered,
             })
     }
 }

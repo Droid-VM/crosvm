@@ -427,6 +427,66 @@ pub struct SingleFileDisk {
     // Whether the backed file is a block device since the punch-hole needs different operation.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     is_block_device_file: bool,
+    // When `inner` has O_DIRECT: the same file opened again without it, for the requests the
+    // kernel refuses under O_DIRECT (see `dio_aligned`). The page cache stays coherent with
+    // direct I/O on the same inode: direct writes invalidate cached pages, direct reads write
+    // back dirty ones first.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    buffered: Option<IoSource<File>>,
+}
+
+/// Alignment O_DIRECT needs on Android's /data (f2fs, fscrypt with inline encryption): file
+/// offset, length and every memory segment on the 4 KiB filesystem block. An unaligned offset or
+/// length gives EINVAL; offset and length aligned with a buffer that is only sector aligned gives
+/// EIO (blk-crypto data units must not straddle segments). Guests issue such requests (the GPT
+/// header at byte 512, 512-byte aligned buffers), so those go through the buffered file.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const DIO_ALIGN: usize = 4096;
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn dio_aligned(file_offset: u64, mem: &(dyn BackingMemory + Send + Sync), regions: MemRegionIter<'_>) -> bool {
+    if file_offset % DIO_ALIGN as u64 != 0 {
+        return false;
+    }
+    for region in regions {
+        if region.len % DIO_ALIGN != 0 {
+            return false;
+        }
+        match mem.get_volatile_slice(region) {
+            Ok(slice) if slice.as_ptr() as usize % DIO_ALIGN == 0 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+impl SingleFileDisk {
+    /// The file a request goes to: the buffered one when the disk is O_DIRECT and the request is
+    /// not aligned for it.
+    #[allow(unused_variables)]
+    fn source_for(
+        &self,
+        file_offset: u64,
+        mem: &(dyn BackingMemory + Send + Sync),
+        regions: &MemRegionIter<'_>,
+    ) -> &IoSource<File> {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Some(buffered) = &self.buffered {
+            if !dio_aligned(file_offset, mem, regions.clone()) {
+                return buffered;
+            }
+        }
+        &self.inner
+    }
+
+    /// The file for requests whose buffers are ours (not aligned for O_DIRECT)
+    fn buffered_source(&self) -> &IoSource<File> {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Some(buffered) = &self.buffered {
+            return buffered;
+        }
+        &self.inner
+    }
 }
 
 impl DiskGetLen for SingleFileDisk {
@@ -468,7 +528,7 @@ impl AsyncDisk for SingleFileDisk {
         mem: Arc<dyn BackingMemory + Send + Sync>,
         mem_offsets: cros_async::MemRegionIter<'a>,
     ) -> Result<usize> {
-        self.inner
+        self.source_for(file_offset, &*mem, &mem_offsets)
             .read_to_mem(Some(file_offset), mem, mem_offsets)
             .await
             .map_err(Error::ReadToMem)
@@ -480,7 +540,7 @@ impl AsyncDisk for SingleFileDisk {
         mem: Arc<dyn BackingMemory + Send + Sync>,
         mem_offsets: cros_async::MemRegionIter<'a>,
     ) -> Result<usize> {
-        self.inner
+        self.source_for(file_offset, &*mem, &mem_offsets)
             .write_from_mem(Some(file_offset), mem, mem_offsets)
             .await
             .map_err(Error::WriteFromMem)
@@ -516,7 +576,7 @@ impl AsyncDisk for SingleFileDisk {
             let write_size = min(remaining, buf_size) as usize;
             let buf = vec![0u8; write_size];
             nwritten += self
-                .inner
+                .buffered_source()
                 .write_from_vec(Some(file_offset + nwritten), buf)
                 .await
                 .map(|(n, _)| n as u64)
