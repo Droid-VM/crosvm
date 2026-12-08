@@ -913,12 +913,16 @@ fn create_battery_node(fdt: &mut Fdt, mmio_base: u64, irq: u32) -> Result<()> {
     Ok(())
 }
 
-fn create_tpm_crb_node(fdt: &mut Fdt) -> Result<()> {
+fn create_tpm_crb_node(fdt: &mut Fdt, shared_buf: Option<(u64, u64)>) -> Result<()> {
     let name = format!("tpm-crb@{:x}", AARCH64_TPM_CRB_ADDR);
     let reg = [AARCH64_TPM_CRB_ADDR, AARCH64_TPM_CRB_SIZE];
     let node = fdt.root_mut().subnode_mut(&name)?;
     node.set_prop("compatible", "tcg,tpm-crb")?;
     node.set_prop("reg", &reg)?;
+    if let Some((base, size)) = shared_buf {
+        let crb_shared = [base, size];
+        node.set_prop("crb-shared-buf", &crb_shared)?;
+    }
     Ok(())
 }
 
@@ -1267,7 +1271,14 @@ pub fn create_fdt(
     create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges, dma_pool_phandle, mbi.is_some())?;
     create_rtc_node(&mut fdt)?;
     create_gpio_node(&mut fdt)?;
-    create_tpm_crb_node(&mut fdt)?;
+    let tpm_shared_buf = shim_handoff_resv.and_then(|(gpa, size)| {
+        if size >= 0x2000 {
+            Some((gpa + 0x1000, AARCH64_TPM_CRB_SIZE))
+        } else {
+            None
+        }
+    });
+    create_tpm_crb_node(&mut fdt, tpm_shared_buf)?;
     if let Some((bat_mmio_base, bat_irq)) = bat_mmio_base_and_irq {
         create_battery_node(&mut fdt, bat_mmio_base, bat_irq)?;
     }

@@ -1582,6 +1582,17 @@ impl arch::LinuxArch for AArch64 {
             virtio_mmio_fdt.push((base, devices::virtio::VIRTIO_MMIO_REGION_SZ, irq, edge));
         }
 
+        let tpm_shared_buf = mem
+            .regions()
+            .find(|r| r.options.purpose == MemoryRegionPurpose::ShimHandoff)
+            .and_then(|r| {
+                if r.size as u64 >= 0x2000 {
+                    Some((mem.clone(), r.guest_addr.unchecked_add(0x1000)))
+                } else {
+                    None
+                }
+            });
+
         let (vmwdt_host_tube, vmwdt_control_tube) = Tube::pair().map_err(Error::CreateTube)?;
         let pm = Self::add_arch_devs(
             irq_chip.as_irq_chip_mut(),
@@ -1589,6 +1600,7 @@ impl arch::LinuxArch for AArch64 {
             vcpu_count,
             _vm_evt_wrtube,
             vmwdt_control_tube,
+            tpm_shared_buf,
         )?;
 
         let pflash_cfg = if let Some(pflash_image) = components.pflash_image.take() {
@@ -2543,6 +2555,7 @@ impl AArch64 {
         vcpu_count: usize,
         vm_evt_wrtube: &SendTube,
         vmwdt_request_tube: Tube,
+        tpm_shared_buf: Option<(GuestMemory, GuestAddress)>,
     ) -> Result<Arc<Mutex<devices::pl061::Pl061>>> {
         let rtc_evt = devices::IrqEdgeEvent::new().map_err(Error::CreateEvent)?;
         let rtc = devices::pl030::Pl030::new(rtc_evt.try_clone().map_err(Error::CloneEvent)?);
@@ -2592,8 +2605,8 @@ impl AArch64 {
         )
         .expect("failed to add pmreset device");
 
-        // TPM 2.0 CRB MMIO device (backed on Android by embedded libtpms).
-        let tpm_crb = devices::TpmCrb::new(AARCH64_TPM_CRB_ADDR);
+        // TPM 2.0 CRB MMIO / Start Method 8 shared-RAM doorbell device (backed on Android by embedded libtpms).
+        let tpm_crb = devices::TpmCrb::new(AARCH64_TPM_CRB_ADDR, tpm_shared_buf);
         bus.insert(
             Arc::new(Mutex::new(tpm_crb)),
             AARCH64_TPM_CRB_ADDR,

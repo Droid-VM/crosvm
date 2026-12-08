@@ -18,6 +18,8 @@ use base::error;
 use base::info;
 use base::warn;
 use snapshot::AnySnapshot;
+use vm_memory::GuestAddress;
+use vm_memory::GuestMemory;
 
 use crate::pci::CrosvmDeviceId;
 use crate::BusAccessInfo;
@@ -27,6 +29,8 @@ use crate::Suspendable;
 
 /// Total MMIO size of the TPM CRB region (1 page = 4 KiB).
 pub const TPM_CRB_MMIO_SIZE: u64 = 0x1000;
+/// Page offset inside the Gunyah shared handoff region reserved for Start Method 8 CRB RAM.
+pub const TPM_CRB_SHARED_OFFSET: u64 = 0x1000;
 /// Offset of the CRB Control Area inside the 4 KiB block (advertised in ACPI TPM2).
 pub const TPM_CRB_CTRL_AREA_OFFSET: u64 = 0x40;
 /// Offset of the shared Command/Response data buffer inside the 4 KiB block.
@@ -404,20 +408,47 @@ pub fn default_tpm_state_path() -> PathBuf {
     PathBuf::from("/data/local/tmp/crosvm_tpm2.state")
 }
 
-/// TCG PC Client TPM 2.0 CRB MMIO device.
+/// Flush and invalidate host data-cache lines covering a Gunyah-shared RAM page so
+/// non-cacheable guest (`MmMapIoSpaceEx(..., PAGE_NOCACHE)`) writes/reads stay coherent.
+#[inline]
+fn cache_clean_invalidate(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dc civac` is permitted at EL0 on Linux/Android ARM64 (SCTLR_EL1.UCI=1) and
+    // `ptr..ptr+len` is a valid readable/writable mapping obtained from `GuestMemory`.
+    unsafe {
+        let start = (ptr as usize) & !63usize;
+        let end = (ptr as usize).saturating_add(len);
+        let mut addr = start;
+        while addr < end {
+            core::arch::asm!(
+                "dc civac, {0}",
+                in(reg) addr,
+                options(nostack, preserves_flags),
+            );
+            addr += 64;
+        }
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (ptr, len);
+}
+
+/// TCG PC Client TPM 2.0 CRB MMIO / shared-RAM doorbell device.
 pub struct TpmCrb {
     base_addr: u64,
+    shared_buf: Option<(GuestMemory, GuestAddress)>,
     regs: [u8; CRB_DATA_BUF_OFFSET],
     data_buf: [u8; CRB_DATA_BUF_SIZE],
     backend: tpms_backend::Backend,
 }
 
 impl TpmCrb {
-    pub fn new(base_addr: u64) -> Self {
+    pub fn new(base_addr: u64, shared_buf: Option<(GuestMemory, GuestAddress)>) -> Self {
         let state_path = default_tpm_state_path();
         let backend = tpms_backend::Backend::new(state_path);
         let mut dev = TpmCrb {
             base_addr,
+            shared_buf,
             regs: [0u8; CRB_DATA_BUF_OFFSET],
             data_buf: [0u8; CRB_DATA_BUF_SIZE],
             backend,
@@ -447,7 +478,12 @@ impl TpmCrb {
 
     fn init_regs(&mut self) {
         self.regs.fill(0);
-        let buf_addr = self.base_addr + (CRB_DATA_BUF_OFFSET as u64);
+        let crb_base = self
+            .shared_buf
+            .as_ref()
+            .map(|(_, gpa)| gpa.offset())
+            .unwrap_or(self.base_addr);
+        let buf_addr = crb_base + (CRB_DATA_BUF_OFFSET as u64);
         self.write_u32_reg(
             CRB_LOC_STATE,
             LOC_STATE_TPM_ESTABLISHED | LOC_STATE_TPM_REG_VALID_STS,
@@ -463,6 +499,84 @@ impl TpmCrb {
         self.write_u32_reg(CRB_CTRL_RSP_SIZE, CRB_DATA_BUF_SIZE as u32);
         self.write_u32_reg(CRB_CTRL_RSP_LADDR, buf_addr as u32);
         self.write_u32_reg(CRB_CTRL_RSP_HADDR, (buf_addr >> 32) as u32);
+
+        if let Some((ref mem, gpa)) = self.shared_buf {
+            let mut page = [0u8; TPM_CRB_MMIO_SIZE as usize];
+            page[..CRB_DATA_BUF_OFFSET].copy_from_slice(&self.regs);
+            if let Err(e) = mem.write_all_at_addr(&page, gpa) {
+                error!("tpm_crb: failed to init shared CRB page at {:#x}: {}", gpa.offset(), e);
+            } else if let Ok(ptr) = mem.get_host_address_range(gpa, TPM_CRB_MMIO_SIZE as usize) {
+                cache_clean_invalidate(ptr, TPM_CRB_MMIO_SIZE as usize);
+                info!(
+                    "tpm_crb: initialized StartMethod=8 shared CRB page at gpa={:#x} (ctrl={:#x}, buf={:#x})",
+                    gpa.offset(),
+                    gpa.offset() + TPM_CRB_CTRL_AREA_OFFSET,
+                    buf_addr,
+                );
+            }
+        }
+    }
+
+    /// Process a Start Method 8 ACPI `_DSM` doorbell write against the Gunyah-shared CRB page.
+    fn handle_shared_doorbell(&mut self) {
+        let (mem, gpa) = match self.shared_buf.as_ref() {
+            Some((m, g)) => (m.clone(), *g),
+            None => return,
+        };
+        let host_ptr = match mem.get_host_address_range(gpa, TPM_CRB_MMIO_SIZE as usize) {
+            Ok(p) => p,
+            Err(e) => {
+                error!("tpm_crb: shared CRB host addr error: {}", e);
+                return;
+            }
+        };
+
+        // Pull non-cacheable guest writes into host view.
+        cache_clean_invalidate(host_ptr, TPM_CRB_MMIO_SIZE as usize);
+
+        let read_u32 = |off: usize| -> u32 {
+            let mut b = [0u8; 4];
+            if mem.read_exact_at_addr(&mut b, gpa.unchecked_add(off as u64)).is_ok() {
+                u32::from_le_bytes(b)
+            } else {
+                0
+            }
+        };
+        let write_u32 = |off: usize, v: u32| {
+            let _ = mem.write_all_at_addr(&v.to_le_bytes(), gpa.unchecked_add(off as u64));
+        };
+
+        let mut req = read_u32(CRB_CTRL_REQ);
+        let mut sts = read_u32(CRB_CTRL_STS);
+        let cancel = read_u32(CRB_CTRL_CANCEL);
+        let start = read_u32(CRB_CTRL_START);
+
+        if req & CTRL_REQ_CMD_READY != 0 {
+            sts &= !CTRL_STS_TPM_IDLE;
+            req = 0;
+            write_u32(CRB_CTRL_STS, sts);
+            write_u32(CRB_CTRL_REQ, req);
+        } else if req & CTRL_REQ_GO_IDLE != 0 {
+            sts |= CTRL_STS_TPM_IDLE;
+            req = 0;
+            write_u32(CRB_CTRL_STS, sts);
+            write_u32(CRB_CTRL_REQ, req);
+        }
+
+        if cancel & 1 != 0 {
+            write_u32(CRB_CTRL_START, 0);
+        } else if start & 1 != 0 {
+            let buf_gpa = gpa.unchecked_add(CRB_DATA_BUF_OFFSET as u64);
+            if mem.read_exact_at_addr(&mut self.data_buf, buf_gpa).is_ok() {
+                self.execute_command();
+                let _ = mem.write_all_at_addr(&self.data_buf, buf_gpa);
+            }
+            write_u32(CRB_CTRL_STS, sts & !CTRL_STS_TPM_IDLE);
+            write_u32(CRB_CTRL_START, 0);
+        }
+
+        // Push host response and cleared CRB control bits to PoC for non-cacheable guest reads.
+        cache_clean_invalidate(host_ptr, TPM_CRB_MMIO_SIZE as usize);
     }
 
     fn execute_command(&mut self) {
@@ -583,6 +697,10 @@ impl BusDevice for TpmCrb {
     }
 
     fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        if self.shared_buf.is_some() {
+            self.handle_shared_doorbell();
+            return;
+        }
         let off = info.offset as usize;
         if off >= CRB_DATA_BUF_OFFSET {
             let buf_off = off - CRB_DATA_BUF_OFFSET;
