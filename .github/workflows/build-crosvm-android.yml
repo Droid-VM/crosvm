@@ -38,21 +38,20 @@ jobs:
           tar xf libtpms.tar.gz
           cd libtpms-0.9.6
           python3 - <<'PY'
-          import glob
-          patched = 0
-          for p in glob.glob('src/tpm2/*Profile*.h') + ['src/tpm2/TpmProfile.h', 'src/tpm2/VendorString.h']:
-              try:
-                  s = open(p).read()
-              except FileNotFoundError:
-                  continue
-              orig = s
-              s = s.replace('"IBM "', '"QCOM"').replace('0x49424D20', '0x51434F4D')
-              s = s.replace('"SW  "', '"QCOM"').replace('" TPM"', '"fTPM"')
-              if s != orig:
-                  open(p, 'w').write(s)
-                  print(f'Patched Qualcomm fTPM identity in {p}')
-                  patched += 1
-          assert patched > 0, 'Failed to locate MANUFACTURER/VENDOR_STRING in libtpms headers'
+          import re
+          p = 'src/tpm2/VendorString.h'
+          s = open(p).read()
+          s, n1 = re.subn(r'(#define\s+MANUFACTURER\s+)"[^"]*"', r'\1"QCOM"', s)
+          s, n2 = re.subn(r'(#define\s+VENDOR_STRING_1\s+)"[^"]*"', r'\1"QCOM"', s)
+          s, n3 = re.subn(r'(#define\s+VENDOR_STRING_2\s+)"[^"]*"', r'\1"fTPM"', s)
+          s, n4 = re.subn(r'(#define\s+FIRMWARE_V1\s+)\([^)]*\)', r'\1(0x00060018)', s)
+          s, n5 = re.subn(r'(#define\s+FIRMWARE_V2\s+)\([^)]*\)', r'\1(0x00000001)', s)
+          assert (n1, n2, n3, n4, n5) == (1, 1, 1, 1, 1), f'Unexpected VendorString.h match counts: {(n1, n2, n3, n4, n5)}'
+          open(p, 'w').write(s)
+          print('Patched Qualcomm fTPM identity in', p)
+          for line in s.splitlines():
+              if any(k in line for k in ('MANUFACTURER', 'VENDOR_STRING_', 'FIRMWARE_V')):
+                  print('  ', line)
           PY
           export CC="$TOOLCHAIN/bin/aarch64-linux-android29-clang"
           export AR="$TOOLCHAIN/bin/llvm-ar"
