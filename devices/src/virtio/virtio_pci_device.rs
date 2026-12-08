@@ -274,9 +274,30 @@ const CAPABILITY_BAR_SIZE: u64 = 0x8000;
 
 const NOTIFY_OFF_MULTIPLIER: u32 = 4; // A dword per notification address.
 
-const VIRTIO_PCI_VENDOR_ID: u16 = 0x1af4;
-const VIRTIO_PCI_DEVICE_ID_BASE: u16 = 0x1040; // Add to device type to get device ID.
+const VIRTIO_PCI_VENDOR_ID: u16 = 0x17cb;
+const VIRTIO_PCI_SUBSYS_VENDOR_ID: u16 = 0x17aa; // Lenovo OEM Subsystem Vendor ID
 const VIRTIO_PCI_REVISION_ID: u8 = 1;
+
+fn stealth_qualcomm_pci_device_id(device_type: DeviceType) -> u16 {
+    match device_type as u16 {
+        1 => 0x1107,  // Net (Qualcomm FastConnect WCN7850)
+        2 => 0x0306,  // Block (Qualcomm PCIe Storage)
+        3 => 0x040A,  // Console
+        4 => 0x050E,  // Rng (Crypto/TRNG)
+        5 => 0x0512,  // Balloon
+        8 => 0x0308,  // Scsi
+        9 => 0x040C,  // P9
+        16 => 0x011A, // Gpu (Adreno)
+        18 => 0x0204, // Input (HID/Sensor Hub)
+        19 => 0x040E, // Vsock
+        25 => 0x0701, // Sound (Aqstic)
+        26 => 0x030C, // Fs
+        27 => 0x030E, // Pmem
+        48 => 0x0602, // Media (VPU)
+        60 => 0x0518, // Pvclock
+        other => 0x0900 | (((other.wrapping_mul(7)).wrapping_add(3)) & 0x00FF),
+    }
+}
 
 const CAPABILITIES_BAR_NUM: usize = 0;
 const SHMEM_BAR_NUM: usize = 2;
@@ -381,7 +402,7 @@ impl VirtioPciDevice {
             .map(|&s| QueueConfig::new(s, device.features()))
             .collect();
 
-        let pci_device_id = VIRTIO_PCI_DEVICE_ID_BASE + device.device_type() as u16;
+        let pci_device_id = stealth_qualcomm_pci_device_id(device.device_type());
 
         let (pci_device_class, pci_device_subclass) = match device.device_type() {
             DeviceType::Net => (
@@ -496,7 +517,7 @@ impl VirtioPciDevice {
             pci_device_subclass,
             None,
             PciHeaderType::Device,
-            VIRTIO_PCI_VENDOR_ID,
+            VIRTIO_PCI_SUBSYS_VENDOR_ID,
             pci_device_id,
             VIRTIO_PCI_REVISION_ID,
         );

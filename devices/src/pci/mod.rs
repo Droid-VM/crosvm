@@ -117,6 +117,7 @@ pub const PCI_VCFG_NOTY: usize = 0x2;
 
 pub const PCI_VENDOR_ID_INTEL: u16 = 0x8086;
 pub const PCI_VENDOR_ID_REDHAT: u16 = 0x1b36;
+pub const PCI_VENDOR_ID_QUALCOMM: u16 = 0x17cb;
 
 #[repr(u16)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]

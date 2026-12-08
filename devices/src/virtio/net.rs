@@ -550,8 +550,19 @@ where
         pci_address: Option<PciAddress>,
         #[cfg(windows)] slirp_kill_evt: Option<Event>,
     ) -> Result<Self, NetError> {
+        let guest_mac = mac_addr.map(|mac| {
+            let mut o = mac.octets();
+            // Replace locally-administered (bit 1 set, e.g. 02:xx:xx) or QEMU/KVM OUI
+            // with an IEEE-registered Qualcomm/Rivet unicast OUI (9C:B6:D0).
+            if (o[0] & 0x02) != 0 || o[0..3] == [0x52, 0x54, 0x00] {
+                o[0] = 0x9c;
+                o[1] = 0xb6;
+                o[2] = 0xd0;
+            }
+            o
+        });
         let net = Self {
-            guest_mac: mac_addr.map(|mac| mac.octets()),
+            guest_mac,
             queue_sizes: vec![QUEUE_SIZE; taps.len() * 2 + 1].into_boxed_slice(),
             worker_threads: Vec::new(),
             taps,

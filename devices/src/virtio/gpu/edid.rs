@@ -230,9 +230,9 @@ impl DisplayInfo {
 }
 
 fn populate_display_name(edid_block: &mut [u8]) {
-    // Display Product Name String Descriptor Tag
+    // Display Product Name String Descriptor Tag (13 bytes, Lenovo ThinkPad eDP panel)
     edid_block[0..5].clone_from_slice(&[0x00, 0x00, 0x00, 0xFC, 0x00]);
-    edid_block[5..].clone_from_slice("CrosvmDisplay".as_bytes());
+    edid_block[5..].clone_from_slice("LEN40BA      ".as_bytes());
 }
 
 fn populate_detailed_timing(edid_block: &mut [u8], info: &DisplayInfo) {
@@ -352,7 +352,7 @@ fn populate_header(edid: &mut [u8]) {
     edid[6] = 0xFF;
     edid[7] = 0x00;
 
-    let manufacturer_name: [char; 3] = ['G', 'G', 'L'];
+    let manufacturer_name: [char; 3] = ['L', 'E', 'N'];
     // 00001 -> A, 00010 -> B, etc
     let manufacturer_id: u16 = manufacturer_name
         .iter()
@@ -360,16 +360,16 @@ fn populate_header(edid: &mut [u8]) {
         .fold(0u16, |res, lsb| (res << 5) | (lsb as u16));
     edid[8..10].copy_from_slice(&manufacturer_id.to_be_bytes());
 
-    let manufacture_product_id: u16 = 1;
+    let manufacture_product_id: u16 = 0x40ba;
     edid[10..12].copy_from_slice(&manufacture_product_id.to_le_bytes());
 
-    let serial_id: u32 = 1;
+    let serial_id: u32 = 0x26110849;
     edid[12..16].copy_from_slice(&serial_id.to_le_bytes());
 
-    let manufacture_week: u8 = 8;
+    let manufacture_week: u8 = 24;
     edid[16] = manufacture_week;
 
-    let manufacture_year: u32 = 2022;
+    let manufacture_year: u32 = 2025;
     edid[17] = (manufacture_year - 1990u32) as u8;
 }
 

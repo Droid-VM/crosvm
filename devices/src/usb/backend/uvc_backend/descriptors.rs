@@ -12,8 +12,8 @@
 /// Size of the UVC 1.1 probe/commit control structure in bytes.
 pub const PROBE_LEN: usize = 34;
 
-pub const VENDOR_ID: u16 = 0x0525;
-pub const PRODUCT_ID: u16 = 0xa4a2;
+pub const VENDOR_ID: u16 = 0x04f2;
+pub const PRODUCT_ID: u16 = 0xb751;
 
 /// Configuration value of the single configuration.
 pub const CONFIG_VALUE: u8 = 1;

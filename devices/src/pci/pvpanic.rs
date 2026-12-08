@@ -39,10 +39,11 @@ use crate::pci::pci_device::Result;
 use crate::pci::PciAddress;
 use crate::pci::PciBarIndex;
 use crate::pci::PciDeviceError;
-use crate::pci::PCI_VENDOR_ID_REDHAT;
+use crate::pci::PCI_VENDOR_ID_QUALCOMM;
 use crate::Suspendable;
 
-const PCI_DEVICE_ID_REDHAT_PVPANIC: u16 = 0x0011;
+const PCI_DEVICE_ID_QUALCOMM_WATCHDOG: u16 = 0x051A;
+const PCI_SUBSYS_VENDOR_ID_LENOVO: u16 = 0x17AA;
 const PCI_PVPANIC_REVISION_ID: u8 = 1;
 
 const PVPANIC_BAR_INDEX: PciBarIndex = 0;
@@ -92,14 +93,14 @@ pub struct PvPanicPciDevice {
 impl PvPanicPciDevice {
     pub fn new(evt_wrtube: SendTube) -> PvPanicPciDevice {
         let config_regs = PciConfiguration::new(
-            PCI_VENDOR_ID_REDHAT,
-            PCI_DEVICE_ID_REDHAT_PVPANIC,
+            PCI_VENDOR_ID_QUALCOMM,
+            PCI_DEVICE_ID_QUALCOMM_WATCHDOG,
             PciClassCode::Other,
             &PciOtherSubclass::Other,
             None,
             PciHeaderType::Device,
-            0xFF,
-            0xFF,
+            PCI_SUBSYS_VENDOR_ID_LENOVO,
+            PCI_DEVICE_ID_QUALCOMM_WATCHDOG,
             PCI_PVPANIC_REVISION_ID,
         );
 
