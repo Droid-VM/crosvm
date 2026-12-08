@@ -28,7 +28,7 @@ jobs:
           curl -sSLf --retry 5 -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz"
           tar xf openssl.tar.gz
           cd openssl-3.0.15
-          ./Configure android-arm64 -D__ANDROID_API__=29 no-shared no-apps no-tests no-docs no-dso no-engine no-legacy no-asm no-comp --prefix="$SYSROOT"
+          ./Configure android-arm64 -D__ANDROID_API__=29 no-shared no-tests no-dso no-engine no-legacy no-asm no-comp --prefix="$SYSROOT"
           make -j"$(nproc)" build_libs
           make install_dev
           cd "$BUILD"
