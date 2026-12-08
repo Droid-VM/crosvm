@@ -42,7 +42,8 @@ use crate::pci::PciDeviceError;
 use crate::pci::PCI_VENDOR_ID_QUALCOMM;
 use crate::Suspendable;
 
-const PCI_DEVICE_ID_QUALCOMM_WATCHDOG: u16 = 0x8611;
+const PCI_DEVICE_ID_QUALCOMM_WATCHDOG: u16 = 0x051A;
+const PCI_SUBSYS_VENDOR_ID_LENOVO: u16 = 0x17AA;
 const PCI_PVPANIC_REVISION_ID: u8 = 1;
 
 const PVPANIC_BAR_INDEX: PciBarIndex = 0;
@@ -98,7 +99,7 @@ impl PvPanicPciDevice {
             &PciOtherSubclass::Other,
             None,
             PciHeaderType::Device,
-            PCI_VENDOR_ID_QUALCOMM,
+            PCI_SUBSYS_VENDOR_ID_LENOVO,
             PCI_DEVICE_ID_QUALCOMM_WATCHDOG,
             PCI_PVPANIC_REVISION_ID,
         );
