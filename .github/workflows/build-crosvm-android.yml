@@ -8,6 +8,88 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
+      - name: Build static libtpms_bundled.a (arm64-v8a, symbol-isolated)
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake libtool pkg-config gawk
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -1)}"
+          [ -n "$NDK_DIR" ] && [ -d "$NDK_DIR" ] || { echo "Android NDK not found"; exit 1; }
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$TOOLCHAIN/bin:$PATH"
+          export ANDROID_NDK_ROOT="$NDK_DIR"
+          SYSROOT="/tmp/tpms-sysroot"
+          BUILD="/tmp/tpms-build"
+          rm -rf "$SYSROOT" "$BUILD"
+          mkdir -p "$SYSROOT" "$BUILD"
+          cd "$BUILD"
+
+          # 1) Static OpenSSL 3.0.15 for aarch64-linux-android29
+          curl -sSLf --retry 5 -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz"
+          tar xf openssl.tar.gz
+          cd openssl-3.0.15
+          ./Configure android-arm64 -D__ANDROID_API__=29 no-shared no-apps no-tests no-docs no-dso no-engine no-legacy no-asm no-comp --prefix="$SYSROOT"
+          make -j"$(nproc)" build_libs
+          make install_dev
+          cd "$BUILD"
+
+          # 2) Static libtpms 0.9.6 with Qualcomm fTPM manufacturer identity
+          curl -sSLf --retry 5 -o libtpms.tar.gz "https://github.com/stefanberger/libtpms/archive/refs/tags/v0.9.6.tar.gz"
+          tar xf libtpms.tar.gz
+          cd libtpms-0.9.6
+          python3 - <<'PY'
+          import glob
+          patched = 0
+          for p in glob.glob('src/tpm2/*Profile*.h') + ['src/tpm2/TpmProfile.h', 'src/tpm2/VendorString.h']:
+              try:
+                  s = open(p).read()
+              except FileNotFoundError:
+                  continue
+              orig = s
+              s = s.replace('"IBM "', '"QCOM"').replace('0x49424D20', '0x51434F4D')
+              s = s.replace('"SW  "', '"QCOM"').replace('" TPM"', '"fTPM"')
+              if s != orig:
+                  open(p, 'w').write(s)
+                  print(f'Patched Qualcomm fTPM identity in {p}')
+                  patched += 1
+          assert patched > 0, 'Failed to locate MANUFACTURER/VENDOR_STRING in libtpms headers'
+          PY
+          export CC="$TOOLCHAIN/bin/aarch64-linux-android29-clang"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export CFLAGS="-O2 -fPIC -Wno-deprecated-declarations -Wno-unused-but-set-variable"
+          export CPPFLAGS="-I$SYSROOT/include"
+          export LDFLAGS="-L$SYSROOT/lib"
+          export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig"
+          ./autogen.sh --host=aarch64-linux-android --with-tpm2 --with-openssl --disable-shared --enable-static --without-tpm1 \
+            ac_cv_func_malloc_0_nonnull=yes ac_cv_func_realloc_0_nonnull=yes
+          make -C src -j"$(nproc)" libtpms.la
+
+          # 3) Partially link libtpms + OpenSSL libcrypto and localize all non-TPMLIB symbols
+          #    so there is ZERO symbol collision with AOSP BoringSSL in crosvm.
+          "$TOOLCHAIN/bin/ld.lld" -r \
+            --whole-archive src/.libs/libtpms.a --no-whole-archive "$SYSROOT/lib/libcrypto.a" \
+            -o /tmp/libtpms_merged.o
+          "$TOOLCHAIN/bin/llvm-objcopy" \
+            --keep-global-symbol=TPMLIB_ChooseTPMVersion \
+            --keep-global-symbol=TPMLIB_RegisterCallbacks \
+            --keep-global-symbol=TPMLIB_SetBufferSize \
+            --keep-global-symbol=TPMLIB_MainInit \
+            --keep-global-symbol=TPMLIB_Terminate \
+            --keep-global-symbol=TPMLIB_Process \
+            --keep-global-symbol=TPMLIB_VolatileAll_Store \
+            --keep-global-symbol=TPMLIB_SetState \
+            --keep-global-symbol=TPMLIB_GetState \
+            --keep-global-symbol=TPM_Manufacture \
+            /tmp/libtpms_merged.o /tmp/libtpms_isolated.o
+          "$TOOLCHAIN/bin/llvm-ar" rcs /tmp/libtpms_bundled.a /tmp/libtpms_isolated.o
+          echo "=== Exported global symbols in libtpms_bundled.a ==="
+          "$TOOLCHAIN/bin/llvm-nm" --defined-only -g /tmp/libtpms_bundled.a
+          ! "$TOOLCHAIN/bin/llvm-nm" --defined-only -g /tmp/libtpms_bundled.a | grep -E '\b(EVP_|BN_|RSA_|EC_|SHA256|AES_)'
+          ls -lh /tmp/libtpms_bundled.a
+          rm -rf "$SYSROOT" "$BUILD" /tmp/libtpms_merged.o /tmp/libtpms_isolated.o
+
       - name: Free disk space and setup /mnt workspace
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -87,6 +169,8 @@ jobs:
           # Replace external/crosvm with our unified checkout
           rm -rf /mnt/aosp/external/crosvm
           cp -a "$GITHUB_WORKSPACE/crosvm-src" /mnt/aosp/external/crosvm
+          cp -f /tmp/libtpms_bundled.a /mnt/aosp/external/crosvm/third_party/libtpms/libtpms_bundled.a
+          ls -lh /mnt/aosp/external/crosvm/third_party/libtpms/libtpms_bundled.a
           # Grant external/boringssl:libcrypto_static visibility + com.android.virt apex_available
           python3 - <<'PY'
           p = '/mnt/aosp/external/boringssl/Android.bp'
@@ -154,7 +238,7 @@ jobs:
           cp -f "$BIN" "$DEST/crosvm"
 
           # Verify key unified flags/symbols are present
-          for sym in "--mbi-spis" "--virtio-mmio-gpu" "--virtio-mmio-snd" "--virtio-mmio-media" "--uvc-camera" "msm_vidc"; do
+          for sym in "--mbi-spis" "--virtio-mmio-gpu" "--virtio-mmio-snd" "--virtio-mmio-media" "--uvc-camera" "msm_vidc" "tcg,tpm-crb"; do
             strings "$DEST/crosvm" | grep -q -- "$sym" || { echo "MISSING expected string: $sym"; exit 1; }
             echo "VERIFIED string: $sym"
           done

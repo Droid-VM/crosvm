@@ -225,6 +225,9 @@ const AARCH64_PMRESET_SIZE: u64 = 0x1000;
 // MSI_SETSPI_NS. The MBI SPIs follow the ones the board wires (AARCH64_GIC_NR_SPIS).
 const AARCH64_MBI_FRAME_ADDR: u64 = 0x7000;
 const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
+// TCG PC Client TPM 2.0 CRB MMIO region (4 KiB page; Control Area at +0x40, data buffer +0x80..).
+pub(crate) const AARCH64_TPM_CRB_ADDR: u64 = 0x8000;
+pub(crate) const AARCH64_TPM_CRB_SIZE: u64 = 0x1000;
 // The GPIO controller gets one 4k page
 const AARCH64_GPIO_SIZE: u64 = 0x1000;
 // The GPIO controller uses a fixed high SPI (like the vmwdt) so it does not
@@ -2588,6 +2591,15 @@ impl AArch64 {
             AARCH64_PMRESET_SIZE,
         )
         .expect("failed to add pmreset device");
+
+        // TPM 2.0 CRB MMIO device (backed on Android by embedded libtpms).
+        let tpm_crb = devices::TpmCrb::new(AARCH64_TPM_CRB_ADDR);
+        bus.insert(
+            Arc::new(Mutex::new(tpm_crb)),
+            AARCH64_TPM_CRB_ADDR,
+            AARCH64_TPM_CRB_SIZE,
+        )
+        .expect("failed to add tpm-crb device");
 
         // PL061 GPIO controller, used to deliver power/sleep button events to the
         // guest's gpio-keys driver (aarch64 has no ACPI power management block).

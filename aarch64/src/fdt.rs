@@ -55,6 +55,8 @@ use crate::AARCH64_GPIO_IRQ;
 use crate::AARCH64_GPIO_SIZE;
 // These are RTC related constants
 use crate::AARCH64_RTC_ADDR;
+use crate::AARCH64_TPM_CRB_ADDR;
+use crate::AARCH64_TPM_CRB_SIZE;
 use crate::AARCH64_RTC_IRQ;
 use crate::AARCH64_RTC_SIZE;
 // These are serial device related constants.
@@ -911,6 +913,15 @@ fn create_battery_node(fdt: &mut Fdt, mmio_base: u64, irq: u32) -> Result<()> {
     Ok(())
 }
 
+fn create_tpm_crb_node(fdt: &mut Fdt) -> Result<()> {
+    let name = format!("tpm-crb@{:x}", AARCH64_TPM_CRB_ADDR);
+    let reg = [AARCH64_TPM_CRB_ADDR, AARCH64_TPM_CRB_SIZE];
+    let node = fdt.root_mut().subnode_mut(&name)?;
+    node.set_prop("compatible", "tcg,tpm-crb")?;
+    node.set_prop("reg", &reg)?;
+    Ok(())
+}
+
 /// Configuration for the simple framebuffer device tree node.
 pub struct SimplefbDtConfig {
     pub addr: u64,
@@ -1256,6 +1267,7 @@ pub fn create_fdt(
     create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges, dma_pool_phandle, mbi.is_some())?;
     create_rtc_node(&mut fdt)?;
     create_gpio_node(&mut fdt)?;
+    create_tpm_crb_node(&mut fdt)?;
     if let Some((bat_mmio_base, bat_irq)) = bat_mmio_base_and_irq {
         create_battery_node(&mut fdt, bat_mmio_base, bat_irq)?;
     }

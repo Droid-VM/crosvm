@@ -121,6 +121,9 @@ rust_test {
                 "libandroid_camera",
                 "libandroid_codec",
             ],
+            static_libs: [
+                "libtpms_bundled",
+            ],
         },
     },
 }
@@ -334,6 +337,9 @@ rust_library {
             rustlibs: [
                 "libandroid_camera",
                 "libandroid_codec",
+            ],
+            static_libs: [
+                "libtpms_bundled",
             ],
         },
     },

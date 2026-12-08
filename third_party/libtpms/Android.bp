@@ -1,0 +1,22 @@
+// Prebuilt static bundle of libtpms 0.9.6 + OpenSSL 3.0.15 (symbols isolated via
+// llvm-objcopy so only TPMLIB_* symbols are exported and zero BoringSSL collisions occur).
+// Generated during CI build by .github/workflows/build-crosvm-android.yml.
+
+package {
+    default_visibility: ["//external/crosvm:__subpackages__"],
+}
+
+cc_prebuilt_library_static {
+    name: "libtpms_bundled",
+    enabled: false,
+    target: {
+        android_arm64: {
+            enabled: true,
+            srcs: ["libtpms_bundled.a"],
+        },
+    },
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.virt",
+    ],
+}
