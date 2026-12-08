@@ -42,6 +42,14 @@ extern "C" fn AAudioStreamBuilder_setDirection(
 }
 
 #[no_mangle]
+extern "C" fn AAudioStreamBuilder_setPerformanceMode(
+    _builder: *mut AAudioStreamBuilder,
+    _mode: i32,
+) {
+    unimplemented!();
+}
+
+#[no_mangle]
 extern "C" fn AAudioStreamBuilder_setFormat(
     _builder: *mut AAudioStreamBuilder,
     _format: AaudioFormatT,
@@ -87,22 +95,12 @@ extern "C" fn AAudioStream_getBufferSizeInFrames(_stream: *mut AAudioStream) -> 
 }
 
 #[no_mangle]
+extern "C" fn AAudioStream_getPerformanceMode(_stream: *mut AAudioStream) -> i32 {
+    unimplemented!();
+}
+
+#[no_mangle]
 extern "C" fn AAudioStream_requestStart(_stream: *mut AAudioStream) -> AaudioResultT {
-    unimplemented!();
-}
-
-#[no_mangle]
-extern "C" fn AAudioStream_getState(_stream: *mut AAudioStream) -> i32 {
-    unimplemented!();
-}
-
-#[no_mangle]
-extern "C" fn AAudioStream_waitForStateChange(
-    _stream: *mut AAudioStream,
-    _input_state: i32,
-    _next_state: *mut i32,
-    _timeout: i64,
-) -> AaudioResultT {
     unimplemented!();
 }
 
