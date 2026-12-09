@@ -141,6 +141,8 @@ pub use self::suspendable::Suspendable;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub use self::virtcpufreq::VirtCpufreq;
 #[cfg(any(target_os = "android", target_os = "linux"))]
+pub use self::virtcpufreq_v2::register_virtcpufreq_vcpu_tid;
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub use self::virtcpufreq_v2::VirtCpufreqV2;
 pub use self::virtio::VirtioPciDevice;
 #[cfg(feature = "vtpm")]

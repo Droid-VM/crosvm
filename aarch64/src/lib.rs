@@ -1584,6 +1584,7 @@ impl arch::LinuxArch for AArch64 {
                     let domain = *components.vcpu_domains.get(&vcpu).unwrap_or(&(vcpu as u32));
                     virtfreq_size = AARCH64_VIRTFREQ_V2_SIZE;
                     let virt_cpufreq = Arc::new(Mutex::new(VirtCpufreqV2::new(
+                        vcpu,
                         *vcpu_affinity,
                         components.cpu_frequencies.get(&vcpu).unwrap().clone(),
                         components.vcpu_domain_paths.get(&vcpu).cloned(),

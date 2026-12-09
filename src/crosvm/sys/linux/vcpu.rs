@@ -563,10 +563,14 @@ where
                     return ExitState::Stop;
                 }
 
+                let vcpu_tid = gettid();
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                devices::register_virtcpufreq_vcpu_tid(cpu_id, vcpu_tid);
+
                 if let Err(e) = vcpu_pid_tid_tube.send(VcpuPidTid {
                     vcpu_id: cpu_id,
                     process_id: process::id(),
-                    thread_id: gettid() as u32,
+                    thread_id: vcpu_tid as u32,
                 }) {
                     error!("Failed to send vcpu process/thread id: {:#}", e);
                     return ExitState::Crash;
