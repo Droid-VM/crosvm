@@ -146,6 +146,7 @@ pub enum CrosvmDeviceId {
     Pl061 = 24,
     SbsaUart = 25,
     PmReset = 26,
+    TpmCrb = 28,
 }
 
 impl TryFrom<u16> for CrosvmDeviceId {
@@ -176,6 +177,7 @@ impl TryFrom<u16> for CrosvmDeviceId {
             24 => Ok(CrosvmDeviceId::Pl061),
             25 => Ok(CrosvmDeviceId::SbsaUart),
             26 => Ok(CrosvmDeviceId::PmReset),
+            28 => Ok(CrosvmDeviceId::TpmCrb),
             _ => Err(base::Error::new(EINVAL)),
         }
     }

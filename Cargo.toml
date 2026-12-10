@@ -360,6 +360,9 @@ power-monitor-powerd = ["arch/power-monitor-powerd"]
 ## Enables a virtualized TPM device that uses the `org.chromium.Vtpm` dbus service.
 vtpm = ["devices/vtpm"]
 
+## Enables the embedded libtpms-backed TPM 2.0 CRB MMIO / StartMethod=8 device on Android arm64.
+tpm2_crb = ["devices/tpm2_crb"]
+
 #! #### Windows-future
 #!
 #! These features will only be functional in future builds of windows crosvm.

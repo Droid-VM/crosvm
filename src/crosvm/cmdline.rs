@@ -2579,6 +2579,12 @@ pub struct RunCommand {
     /// vCPU threads
     pub task_profiles: Vec<String>,
 
+    #[argh(option, arg_name = "PATH")]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// enable the TPM 2.0 CRB MMIO / StartMethod=8 device and persist NVRAM state at PATH
+    pub tpm2_state_path: Option<PathBuf>,
+
     #[argh(
         option,
         arg_name = "[path=]PATH[,width=WIDTH][,height=HEIGHT][,name=NAME]",
@@ -3122,6 +3128,8 @@ impl TryFrom<RunCommand> for super::config::Config {
             cfg.no_pmu = cmd.no_pmu.unwrap_or_default();
             cfg.swiotlb = cmd.swiotlb;
         }
+
+        cfg.tpm2_state_path = cmd.tpm2_state_path;
 
         cfg.hugepages = cmd.hugepages.unwrap_or_default();
         // The new `--prepare-lend-mthp-mode` selects the LEND strategy. The old

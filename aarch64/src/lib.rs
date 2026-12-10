@@ -212,6 +212,15 @@ const AARCH64_SBSA_UART_SIZE: u64 = 0x1000;
 // One 4k page keeps the whole FADT-declared block inside a single mapping.
 const AARCH64_PMRESET_ADDR: u64 = 0x5000;
 const AARCH64_PMRESET_SIZE: u64 = 0x1000;
+// TCG PC Client TPM 2.0 CRB MMIO region (4 KiB page; Control Area at +0x40, data buffer +0x80..).
+pub(crate) const AARCH64_TPM_CRB_ADDR: u64 = 0x8000;
+pub(crate) const AARCH64_TPM_CRB_SIZE: u64 = 0x1000;
+
+// Ensure `ShimHandoff` at offset 0 of the shared handoff region can never overlap the Start Method 8
+// TPM 2.0 CRB page placed at `TPM_CRB_SHARED_OFFSET`.
+const _: () = assert!(
+    std::mem::size_of::<hypervisor::gunyah_shim_abi::ShimHandoff>() <= devices::tpm_crb::TPM_CRB_SHARED_OFFSET as usize
+);
 // The GPIO controller gets one 4k page
 const AARCH64_GPIO_SIZE: u64 = 0x1000;
 // The GPIO controller uses a fixed high SPI (like the vmwdt) so it does not
@@ -634,7 +643,7 @@ fn init_handoff(mem: &GuestMemory, at: GuestAddress) -> std::result::Result<(), 
     let bytes = unsafe {
         std::slice::from_raw_parts(
             &handoff as *const abi::ShimHandoff as *const u8,
-            std::mem::size_of::<abi::ShimHandoff>(),
+            std::mem::size_of::<hypervisor::gunyah_shim_abi::ShimHandoff>(),
         )
     };
     mem.write_all_at_addr(bytes, at)
@@ -1458,6 +1467,21 @@ impl arch::LinuxArch for AArch64 {
             .map_err(Error::CreatePlatformBus)?;
         pid_debug_label_map.append(&mut platform_pid_debug_label_map);
 
+        let tpm_crb_enabled = components.tpm2_state_path.is_some();
+        let tpm_crb_cfg = components.tpm2_state_path.take().map(|state_path| {
+            let shared_buf = mem
+                .regions()
+                .find(|r| r.options.purpose == MemoryRegionPurpose::ShimHandoff)
+                .and_then(|r| {
+                    let off = devices::tpm_crb::TPM_CRB_SHARED_OFFSET;
+                    if r.size as u64 >= off + AARCH64_TPM_CRB_SIZE {
+                        Some((mem.clone(), r.guest_addr.unchecked_add(off)))
+                    } else {
+                        None
+                    }
+                });
+            (shared_buf, state_path)
+        });
         let (vmwdt_host_tube, vmwdt_control_tube) = Tube::pair().map_err(Error::CreateTube)?;
         let pm = Self::add_arch_devs(
             irq_chip.as_irq_chip_mut(),
@@ -1465,6 +1489,7 @@ impl arch::LinuxArch for AArch64 {
             vcpu_count,
             _vm_evt_wrtube,
             vmwdt_control_tube,
+            tpm_crb_cfg,
         )?;
 
         let pflash_cfg = if let Some(pflash_image) = components.pflash_image.take() {
@@ -1917,6 +1942,7 @@ impl arch::LinuxArch for AArch64 {
             venus_resv,
             test_pool_resv,
             shim_handoff_resv,
+            tpm_crb_enabled,
             drm2kgsl_resv,
             bat_mmio_base_and_irq,
             vmwdt_cfg,
@@ -2339,6 +2365,7 @@ impl AArch64 {
         vcpu_count: usize,
         vm_evt_wrtube: &SendTube,
         vmwdt_request_tube: Tube,
+        tpm_crb_cfg: Option<(Option<(GuestMemory, GuestAddress)>, std::path::PathBuf)>,
     ) -> Result<Arc<Mutex<devices::pl061::Pl061>>> {
         let rtc_evt = devices::IrqEdgeEvent::new().map_err(Error::CreateEvent)?;
         let rtc = devices::pl030::Pl030::new(rtc_evt.try_clone().map_err(Error::CloneEvent)?);
@@ -2387,6 +2414,19 @@ impl AArch64 {
             AARCH64_PMRESET_SIZE,
         )
         .expect("failed to add pmreset device");
+
+        // TPM 2.0 CRB MMIO / Start Method 8 shared-RAM doorbell device (enabled only when
+        // `--tpm2-state-path <PATH>` is passed; backed on Android arm64 by embedded libtpms when
+        // compiled with `--features tpm2_crb`).
+        if let Some((tpm_shared_buf, state_path)) = tpm_crb_cfg {
+            let tpm_crb = devices::TpmCrb::new(AARCH64_TPM_CRB_ADDR, tpm_shared_buf, state_path);
+            bus.insert(
+                Arc::new(Mutex::new(tpm_crb)),
+                AARCH64_TPM_CRB_ADDR,
+                AARCH64_TPM_CRB_SIZE,
+            )
+            .expect("failed to add tpm-crb device");
+        }
 
         // PL061 GPIO controller, used to deliver power/sleep button events to the
         // guest's gpio-keys driver (aarch64 has no ACPI power management block).
