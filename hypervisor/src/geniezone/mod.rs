@@ -626,6 +626,7 @@ impl GeniezoneVm {
                 MemoryRegionPurpose::ProtectedFirmwareRegion => GZVM_USER_MEM_REGION_PROTECT_FW,
                 MemoryRegionPurpose::ReservedMemory => GZVM_USER_MEM_REGION_GUEST_MEM,
                 MemoryRegionPurpose::SharedFramebuffer => GZVM_USER_MEM_REGION_GUEST_MEM,
+                MemoryRegionPurpose::PciBootFramebuffer => GZVM_USER_MEM_REGION_GUEST_MEM,
                 MemoryRegionPurpose::StaticSwiotlbRegion => GZVM_USER_MEM_REGION_STATIC_SWIOTLB,
             };
             // SAFETY:

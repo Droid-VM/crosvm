@@ -238,6 +238,7 @@ impl VmAArch64 for GunyahVm {
                 MemoryRegionPurpose::ProtectedFirmwareRegion => false,
                 MemoryRegionPurpose::ReservedMemory => false,
                 MemoryRegionPurpose::SharedFramebuffer => true,
+                MemoryRegionPurpose::PciBootFramebuffer => true,
                 MemoryRegionPurpose::StaticSwiotlbRegion => true,
             };
 

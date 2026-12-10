@@ -801,8 +801,10 @@ impl PciDevice for VirtioPciDevice {
         resources: &mut SystemAllocator,
     ) -> std::result::Result<Vec<BarRange>, PciDeviceError> {
         let device_type = self.device.device_type();
+        let pci_boot_fb = resources.pci_boot_framebuffer();
         allocate_device_bars(
             self,
+            pci_boot_fb,
             |size: u64, alloc: Alloc, alloc_option: &AllocOptions| {
                 resources
                     .allocate_mmio(
@@ -1061,8 +1063,11 @@ where
     }])
 }
 
+const BOOT_FB_BAR_NUM: usize = 4;
+
 fn allocate_device_bars<F>(
     virtio_pci_device: &mut VirtioPciDevice,
+    pci_boot_fb: Option<(u64, u64)>,
     mut alloc_fn: F,
 ) -> std::result::Result<Vec<BarRange>, PciDeviceError>
 where
@@ -1071,15 +1076,12 @@ where
     let address = virtio_pci_device
         .pci_address
         .expect("allocate_address must be called prior to allocate_device_bars");
+    let is_gpu = virtio_pci_device.device.device_type() == DeviceType::Gpu;
 
     let configs = virtio_pci_device.device.get_device_bars(address);
-    let configs = if !configs.is_empty() {
+    let mut configs = if !configs.is_empty() {
         configs
-    } else {
-        let region = match virtio_pci_device.device.get_shared_memory_region() {
-            None => return Ok(Vec::new()),
-            Some(r) => r,
-        };
+    } else if let Some(region) = virtio_pci_device.device.get_shared_memory_region() {
         let config = PciBarConfiguration::new(
             SHMEM_BAR_NUM,
             region
@@ -1118,21 +1120,54 @@ where
             .set_shared_memory_mapper(vm_requester);
 
         vec![config]
+    } else {
+        Vec::new()
     };
+
+    // When a Gunyah-shared PCI BAR4 boot framebuffer is allocated, the sole 64-bit prefetchable
+    // PCI host-bridge window (`PMemAbove4G`) is dedicated to that framebuffer so EDK2 assigns BAR4
+    // to its exact GPA. Downgrade every other 64-bit BAR (GPU shmem, virtio-fs DAX, virtio-media,
+    // etc.) to non-prefetchable so they allocate cleanly out of `MemAbove4G` without colliding
+    // with `PMemAbove4G`, and expose BAR4 only on `virtio-gpu`.
+    if let Some((_, fb_size)) = pci_boot_fb {
+        for cfg in &mut configs {
+            if cfg.is_64bit_memory() {
+                *cfg = cfg.set_prefetchable(PciBarPrefetchable::NotPrefetchable);
+            }
+        }
+        if is_gpu {
+            configs.push(PciBarConfiguration::new(
+                BOOT_FB_BAR_NUM,
+                fb_size,
+                PciBarRegionType::Memory64BitRegion,
+                PciBarPrefetchable::Prefetchable,
+            ));
+        }
+    }
+
+    if configs.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let mut ranges = vec![];
     for config in configs {
-        let device_addr = alloc_fn(
-            config.size(),
-            Alloc::PciBar {
-                bus: address.bus,
-                dev: address.dev,
-                func: address.func,
-                bar: config.bar_index() as u8,
-            },
-            AllocOptions::new()
-                .prefetchable(config.is_prefetchable())
-                .align(config.size()),
-        )?;
+        let is_boot_fb_bar = is_gpu && config.bar_index() == BOOT_FB_BAR_NUM && pci_boot_fb.is_some();
+        let device_addr = if is_boot_fb_bar {
+            pci_boot_fb.unwrap().0
+        } else {
+            alloc_fn(
+                config.size(),
+                Alloc::PciBar {
+                    bus: address.bus,
+                    dev: address.dev,
+                    func: address.func,
+                    bar: config.bar_index() as u8,
+                },
+                AllocOptions::new()
+                    .prefetchable(config.is_prefetchable() || config.is_64bit_memory())
+                    .align(config.size()),
+            )?
+        };
         let config = config.set_address(device_addr);
         let _device_bar = virtio_pci_device
             .config_regs
@@ -1141,7 +1176,7 @@ where
         ranges.push(BarRange {
             addr: device_addr,
             size: config.size(),
-            prefetchable: false,
+            prefetchable: is_boot_fb_bar,
         });
     }
 
@@ -1178,7 +1213,8 @@ impl HotPluggable for VirtioPciDevice {
     fn configure_device_bars(&mut self) -> std::result::Result<(), PciDeviceError> {
         // For device BAR, the space for CAPABILITY_BAR_SIZE should be skipped.
         let mut simple_allocator = SimpleAllocator::new(CAPABILITY_BAR_SIZE);
-        allocate_device_bars(self, |size, _, _| simple_allocator.alloc(size, size)).map(|_| ())
+        allocate_device_bars(self, None, |size, _, _| simple_allocator.alloc(size, size))
+            .map(|_| ())
     }
 }
 
