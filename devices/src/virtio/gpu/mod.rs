@@ -2135,10 +2135,24 @@ fn set_gpu_worker_rt_prio() {
     }
 }
 
-/// DroidVM default host3d VRAM budget (MiB) when `--gpu vram-mb=` is absent.
+/// DroidVM default host3d VRAM budget (MiB) when neither `--gpu vram-mb=`
+/// nor `DROIDVM_VRAM_MB` is specified.
 const DEFAULT_VRAM_MB: u64 = 2048;
 
 impl Gpu {
+    /// Resolve the host3d VRAM budget advertised to the guest KMD (MiB).
+    /// Precedence: explicit `--gpu vram-mb=` > `DROIDVM_VRAM_MB` env var > `DEFAULT_VRAM_MB`.
+    pub fn resolved_vram_mb(vram_mb: Option<u64>) -> u64 {
+        if let Some(mb) = vram_mb {
+            return mb;
+        }
+        std::env::var("DROIDVM_VRAM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 256)
+            .unwrap_or(DEFAULT_VRAM_MB)
+    }
+
     /// Describe a fixed DRM arena shared at boot. The caller obtains the range
     /// from the VM layout, never from a blob response or a guest address.
     pub fn set_boot_drm_pool(&mut self, base: u64, size: u64) -> anyhow::Result<()> {
@@ -2233,7 +2247,7 @@ impl Gpu {
         Gpu {
             boot_drm_pool: None,
             vram_budget: boot_pool::vram_descriptor(
-                gpu_parameters.vram_mb.unwrap_or(DEFAULT_VRAM_MB) << 20,
+                Gpu::resolved_vram_mb(gpu_parameters.vram_mb) << 20,
             ),
             exit_evt_wrtube,
             gpu_control_tube: Some(gpu_control_tube),
