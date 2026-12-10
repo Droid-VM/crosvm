@@ -51,6 +51,8 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 use super::copy_config;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use super::DescriptorChain;
 use super::DeviceType;
 use super::Interrupt;
 use super::Queue;
@@ -63,6 +65,8 @@ use crate::PciAddress;
 /// http://docs.oasis-open.org/virtio/virtio/v1.0/virtio-v1.0.html#x1-1740003
 #[cfg(windows)]
 pub(crate) const MAX_BUFFER_SIZE: usize = 65562;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) const MAX_MRG_RX_BUF_SIZE: usize = 65600;
 const QUEUE_SIZE: u16 = 1024;
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -196,6 +200,10 @@ impl Default for VhostNetParameters {
     }
 }
 
+fn net_packed_queue_default() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub struct NetParameters {
@@ -206,7 +214,7 @@ pub struct NetParameters {
     // to the fact this struct is used for argument parsing.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub vhost_net: Option<VhostNetParameters>,
-    #[serde(default)]
+    #[serde(default = "net_packed_queue_default")]
     pub packed_queue: bool,
     pub pci_address: Option<PciAddress>,
 }
@@ -339,7 +347,15 @@ pub(super) struct Worker<T: TapT> {
     pub(super) rx_count: usize,
     #[cfg(windows)]
     pub(super) deferred_rx: bool,
-    acked_features: u64,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(super) rx_buf: Vec<u8>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(super) pending_rx_len: usize,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(super) pending_rx_cap: usize,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(super) pending_rx_chains: Vec<DescriptorChain>,
+    pub(super) acked_features: u64,
     vq_pairs: u16,
     #[allow(dead_code)]
     kill_evt: Event,
@@ -399,8 +415,7 @@ where
                 match event.token {
                     Token::RxTap => {
                         let _trace = cros_tracing::trace_event!(VirtioNet, "handle RxTap event");
-                        self.handle_rx_token(&wait_ctx)?;
-                        tap_polling_enabled = false;
+                        self.handle_rx_token(&wait_ctx, &mut tap_polling_enabled)?;
                     }
                     Token::RxQueue => {
                         let _trace = cros_tracing::trace_event!(VirtioNet, "handle RxQueue event");
@@ -408,8 +423,7 @@ where
                             error!("net: error reading rx queue Event: {}", e);
                             break 'wait;
                         }
-                        self.handle_rx_queue(&wait_ctx, tap_polling_enabled)?;
-                        tap_polling_enabled = true;
+                        self.handle_rx_queue(&wait_ctx, &mut tap_polling_enabled)?;
                     }
                     Token::TxQueue => {
                         let _trace = cros_tracing::trace_event!(VirtioNet, "handle TxQueue event");
@@ -522,6 +536,11 @@ where
             | 1 << virtio_net::VIRTIO_NET_F_HOST_UFO
             | 1 << virtio_net::VIRTIO_NET_F_MTU;
 
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            avail_features |= 1 << virtio_net::VIRTIO_NET_F_MRG_RXBUF;
+        }
+
         if vq_pairs > 1 {
             avail_features |= 1 << virtio_net::VIRTIO_NET_F_MQ;
         }
@@ -629,9 +648,10 @@ where
         }
         self.acked_features |= v;
 
-        // Set offload flags to match acked virtio features.
-        if let Some(tap) = self.taps.first() {
-            if let Err(e) = tap.set_offload(virtio_features_to_tap_offload(self.acked_features)) {
+        // Set offload flags on all queues to match acked virtio features.
+        let offload = virtio_features_to_tap_offload(self.acked_features);
+        for tap in &self.taps {
+            if let Err(e) = tap.set_offload(offload) {
                 warn!(
                     "net: failed to set tap offload to match acked features: {}",
                     e
@@ -714,6 +734,18 @@ where
                         rx_count: 0,
                         #[cfg(windows)]
                         deferred_rx: false,
+                        #[cfg(any(target_os = "android", target_os = "linux"))]
+                        rx_buf: if acked_features & (1 << virtio_net::VIRTIO_NET_F_MRG_RXBUF) != 0 {
+                            vec![0u8; MAX_MRG_RX_BUF_SIZE]
+                        } else {
+                            Vec::new()
+                        },
+                        #[cfg(any(target_os = "android", target_os = "linux"))]
+                        pending_rx_len: 0,
+                        #[cfg(any(target_os = "android", target_os = "linux"))]
+                        pending_rx_cap: 0,
+                        #[cfg(any(target_os = "android", target_os = "linux"))]
+                        pending_rx_chains: Vec::new(),
                         kill_evt,
                     };
                     let result = worker.run();
@@ -844,7 +876,7 @@ mod tests {
                     tap_name: "tap".to_string(),
                     mac: None
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -860,7 +892,7 @@ mod tests {
                     tap_name: "tap".to_string(),
                     mac: Some(MacAddress::from_str("3d:70:eb:61:1a:91").unwrap())
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -876,7 +908,7 @@ mod tests {
                     tap_fd: 12,
                     mac: None
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -892,7 +924,7 @@ mod tests {
                     tap_fd: 12,
                     mac: Some(MacAddress::from_str("3d:70:eb:61:1a:91").unwrap())
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -912,7 +944,7 @@ mod tests {
                     netmask: Ipv4Addr::from_str("255.255.255.0").unwrap(),
                     mac: MacAddress::from_str("3d:70:eb:61:1a:91").unwrap(),
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -928,7 +960,7 @@ mod tests {
                     tap_fd: 12,
                     mac: None,
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: Some(PciAddress {
                     bus: 0,
                     dev: 1,
@@ -969,7 +1001,7 @@ mod tests {
                     netmask: Ipv4Addr::from_str("255.255.255.0").unwrap(),
                     mac: MacAddress::from_str("3d:70:eb:61:1a:91").unwrap(),
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -984,7 +1016,7 @@ mod tests {
                     tap_fd: 3,
                     mac: None
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -999,7 +1031,7 @@ mod tests {
                     tap_name: "crosvm_tap".to_owned(),
                     mac: None
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: None,
             }
         );
@@ -1014,6 +1046,22 @@ mod tests {
                 mode: NetParametersMode::TapName {
                     tap_name: "crosvm_tap".to_owned(),
                     mac: Some(MacAddress::from_str("3d:70:eb:61:1a:91").unwrap())
+                },
+                packed_queue: true,
+                pci_address: None,
+            }
+        );
+
+        let params = from_net_arg("tap-name=tap,packed-queue=false").unwrap();
+        assert_eq!(
+            params,
+            NetParameters {
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                vhost_net: None,
+                vq_pairs: None,
+                mode: NetParametersMode::TapName {
+                    tap_name: "tap".to_string(),
+                    mac: None
                 },
                 packed_queue: false,
                 pci_address: None,
@@ -1062,7 +1110,7 @@ mod tests {
                     tap_name: "crosvm_tap".to_owned(),
                     mac: None,
                 },
-                packed_queue: false,
+                packed_queue: true,
                 pci_address: Some(PciAddress {
                     bus: 0,
                     dev: 1,
