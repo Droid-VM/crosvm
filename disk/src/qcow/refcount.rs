@@ -13,6 +13,12 @@ use crate::qcow::vec_cache::CacheMap;
 use crate::qcow::vec_cache::Cacheable;
 use crate::qcow::vec_cache::VecCache;
 
+// Upper bound on the memory used by the in-memory refblock cache (16 MiB -> 256 entries at
+// default 64 KiB clusters, or 8 entries at 2 MiB clusters).
+const REFBLOCK_CACHE_MAX_BYTES: u64 = 16 << 20;
+const REFBLOCK_CACHE_MIN_ENTRIES: usize = 8;
+const REFBLOCK_CACHE_MAX_ENTRIES: usize = 256;
+
 #[sorted]
 #[derive(Error, Debug)]
 pub enum Error {
@@ -66,10 +72,16 @@ impl RefCount {
         )?);
         let max_valid_cluster_index = (ref_table.len() as u64) * refcount_block_entries - 1;
         let max_valid_cluster_offset = max_valid_cluster_index * cluster_size;
+        let refblock_cache_max = (REFBLOCK_CACHE_MAX_BYTES / cluster_size)
+            .clamp(
+                REFBLOCK_CACHE_MIN_ENTRIES as u64,
+                REFBLOCK_CACHE_MAX_ENTRIES as u64,
+            )
+            as usize;
         Ok(RefCount {
             ref_table,
             refcount_table_offset,
-            refblock_cache: CacheMap::new(256),
+            refblock_cache: CacheMap::new(refblock_cache_max),
             refcount_block_entries,
             cluster_size,
             max_valid_cluster_offset,

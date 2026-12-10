@@ -208,6 +208,12 @@ const QCOW_COMPRESSION_TYPE_ZSTD: u8 = 1;
 // always cached; with the qcow2 default 64 KiB cluster size this holds 32 clusters.
 const DECOMPRESSED_CLUSTER_CACHE_BYTES: u64 = 2 << 20;
 
+// Upper bound on the memory used by the in-memory L2 table cache (64 MiB -> 1024 entries at
+// default 64 KiB clusters covering 512 GiB virtual space, or 32 entries at 2 MiB clusters).
+const L2_CACHE_MAX_BYTES: u64 = 64 << 20;
+const L2_CACHE_MIN_ENTRIES: usize = 16;
+const L2_CACHE_MAX_ENTRIES: usize = 1024;
+
 // Upper bound on the number of worker threads used to decompress the clusters of a single read
 // request in parallel. Decompression is pure CPU work, so parallelizing it across cores turns the
 // per-cluster decode of a large (multi-cluster) compressed read from serial into concurrent. The
@@ -897,13 +903,16 @@ impl QcowFile {
         .map_err(Error::ReadingRefCounts)?;
 
         let l2_entries = cluster_size / size_of::<u64>() as u64;
+        let l2_cache_max = (L2_CACHE_MAX_BYTES / cluster_size)
+            .clamp(L2_CACHE_MIN_ENTRIES as u64, L2_CACHE_MAX_ENTRIES as u64)
+            as usize;
 
         let mut inner = QcowFileInner {
             raw_file,
             header,
             l1_table,
             l2_entries,
-            l2_cache: CacheMap::new(1024),
+            l2_cache: CacheMap::new(l2_cache_max),
             refcounts,
             current_offset: 0,
             unref_clusters: Vec::new(),
@@ -911,8 +920,8 @@ impl QcowFile {
             punch_clusters: Vec::new(),
             backing_file,
             decompressed_clusters: VecDeque::new(),
-            dirty_data: false,
-            file_grew: false,
+            dirty_data: refcount_rebuild_required,
+            file_grew: refcount_rebuild_required,
         };
 
         // Check that the L1 and refcount tables fit in a 64bit address space.
@@ -987,6 +996,9 @@ impl QcowFile {
 
         let mut qcow = Self::from(file, params)?;
         let inner = qcow.inner.get_mut();
+        // header.write_to() wrote the initial header and extended the file size.
+        inner.dirty_data = true;
+        inner.file_grew = true;
 
         // Set the refcount for each refcount table cluster.
         let cluster_size = 0x01u64 << inner.header.cluster_bits;
@@ -1562,11 +1574,13 @@ impl QcowFileInner {
 
         let max_valid_cluster_offset = self.refcounts.max_valid_cluster_offset();
         if let Some(new_cluster) = self.raw_file.add_cluster_end(max_valid_cluster_offset)? {
+            // Mark file growth immediately after extending the backing file so a failure
+            // in write_cluster() below cannot drop the pending sync_all() requirement.
+            self.dirty_data = true;
+            self.file_grew = true;
             if let Some(initial_data) = initial_data {
                 self.raw_file.write_cluster(new_cluster, initial_data)?;
             }
-            self.dirty_data = true;
-            self.file_grew = true;
             Ok(new_cluster)
         } else {
             error!("No free clusters in get_new_cluster()");
@@ -2074,11 +2088,16 @@ impl QcowFileInner {
         }
         // Write the modified refcount blocks.
         meta_flushed |= self.refcounts.flush_blocks(&mut self.raw_file)?;
+        // Fold meta_flushed into dirty_data before syncing so a transient sync error
+        // is never skipped on a subsequent retry after caches were marked clean.
+        if meta_flushed {
+            self.dirty_data = true;
+        }
         // Sync only when data or metadata changed; use fdatasync when file length did not grow
         // to avoid expensive full filesystem metadata checkpoints on Android UFS storage.
         if self.file_grew {
             self.raw_file.file_mut().sync_all()?;
-        } else if self.dirty_data || meta_flushed {
+        } else if self.dirty_data {
             self.raw_file.file_mut().sync_data()?;
         }
         self.dirty_data = false;
@@ -2104,7 +2123,9 @@ impl QcowFileInner {
         }
         sync_required |= self.refcounts.flush_table(&mut self.raw_file)?;
         if sync_required {
+            self.dirty_data = true;
             self.raw_file.file_mut().sync_data()?;
+            self.dirty_data = false;
         }
 
         // The synced metadata no longer references the storage of freed compressed clusters, so
@@ -3622,6 +3643,77 @@ mod tests {
                 .zip(readback.iter())
             {
                 assert_eq!(orig, read);
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_read_write_fsync() {
+        use std::sync::Arc;
+        use std::thread;
+
+        with_default_file(1024 * 1024 * 16, |qcow_file| {
+            let qcow = Arc::new(qcow_file);
+            const CLUSTER: usize = 65536;
+            for i in 0..8usize {
+                let mut buf = vec![(i as u8).wrapping_add(0x11); CLUSTER];
+                assert_eq!(
+                    qcow.write_at_volatile(VolatileSlice::new(&mut buf), (i * CLUSTER) as u64)
+                        .unwrap(),
+                    CLUSTER
+                );
+            }
+            qcow.fsync().unwrap();
+
+            let mut handles = Vec::new();
+            for t in 0..4usize {
+                let q = Arc::clone(&qcow);
+                handles.push(thread::spawn(move || {
+                    let mut out = vec![0u8; CLUSTER];
+                    for round in 0..32usize {
+                        let c = (t + round) % 4;
+                        let expected = (c as u8).wrapping_add(0x11);
+                        let n = q
+                            .read_at_volatile(VolatileSlice::new(&mut out), (c * CLUSTER) as u64)
+                            .unwrap();
+                        assert_eq!(n, CLUSTER);
+                        assert!(out.iter().all(|&b| b == expected));
+                    }
+                }));
+            }
+
+            {
+                let q = Arc::clone(&qcow);
+                handles.push(thread::spawn(move || {
+                    for round in 0..16u8 {
+                        let c = 4 + (round as usize % 4);
+                        let mut buf = vec![round; CLUSTER];
+                        assert_eq!(
+                            q.write_at_volatile(VolatileSlice::new(&mut buf), (c * CLUSTER) as u64)
+                                .unwrap(),
+                            CLUSTER
+                        );
+                        if round % 4 == 3 {
+                            q.fsync().unwrap();
+                        }
+                    }
+                    q.fsync().unwrap();
+                }));
+            }
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            for c in 4..8usize {
+                let mut verify = vec![0u8; CLUSTER];
+                assert_eq!(
+                    qcow.read_at_volatile(VolatileSlice::new(&mut verify), (c * CLUSTER) as u64)
+                        .unwrap(),
+                    CLUSTER
+                );
+                let expected_round = 12u8 + (c - 4) as u8;
+                assert!(verify.iter().all(|&b| b == expected_round));
             }
         });
     }
