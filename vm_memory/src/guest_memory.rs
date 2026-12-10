@@ -200,6 +200,12 @@ pub enum MemoryRegionPurpose {
     #[default]
     GuestMemoryRegion,
 
+    /// DroidVM: 64 MiB linear UEFI boot framebuffer exposed via virtio-gpu PCI BAR4.
+    /// SHARE'd (not lent) at boot on protected Gunyah so UEFI GOP, Windows winload.efi,
+    /// and host virtio-gpu 2D scanout share the same pages, allowing Windows dxgkrnl to
+    /// transfer POST display ownership directly to virtio-gpu and remove BasicDisplay.
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    PciBootFramebuffer,
     /// PVMFW
     ProtectedFirmwareRegion,
 
@@ -1069,6 +1075,8 @@ impl GuestMemory {
             MemoryRegionPurpose::ShimHandoff => Ok(()),
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             MemoryRegionPurpose::SharedFramebuffer => Ok(()),
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            MemoryRegionPurpose::PciBootFramebuffer => Ok(()),
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             MemoryRegionPurpose::StaticSwiotlbRegion => Ok(()),
             other => Err(Error::ProtectedMemoryAccess(guest_addr, other)),

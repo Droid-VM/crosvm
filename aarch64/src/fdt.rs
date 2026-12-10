@@ -121,7 +121,9 @@ fn create_memory_node(fdt: &mut Fdt, guest_mem: &GuestMemory) -> Result<()> {
                     && r.guest_addr.offset() < AARCH64_PHYS_MEM_START)
                 || matches!(
                     r.options.purpose,
-                    MemoryRegionPurpose::SharedGuestRam | MemoryRegionPurpose::ShimHandoff
+                    MemoryRegionPurpose::SharedGuestRam
+                        | MemoryRegionPurpose::ShimHandoff
+                        | MemoryRegionPurpose::PciBootFramebuffer
                 )
         })
         .map(|r| r.guest_addr.offset())
@@ -1109,6 +1111,29 @@ pub fn create_fdt(
         node.set_prop("compatible", "droidvm,shim-handoff")?;
         node.set_prop("reg", &[gpa, size])?;
         node.set_prop("no-map", ())?;
+    }
+
+    // PCI BAR4 UEFI linear boot framebuffer: SHARE'd at boot on Gunyah so UEFI GOP, Windows
+    // winload.efi, and host virtio-gpu 2D scanout share the same pages inside virtio-gpu BAR4.
+    // Announce under /reserved-memory with its own compatible (NOT droidvm,pool) so Gunyah RM
+    // blesses the memparcel without GunyahPoolAcpiDxe creating a conflicting ACPI device, and
+    // publish /chosen/droidvm,gpu-boot-fb so GunyahVirtioGpuDxe verifies BAR4 matches.
+    if let Some(fb) = guest_mem
+        .regions()
+        .find(|r| r.options.purpose == MemoryRegionPurpose::PciBootFramebuffer)
+    {
+        let gpa = fb.guest_addr.offset();
+        let size = fb.size as u64;
+        let resv = fdt.root_mut().subnode_mut("reserved-memory")?;
+        resv.set_prop("#address-cells", 0x2u32)?;
+        resv.set_prop("#size-cells", 0x2u32)?;
+        resv.set_prop("ranges", ())?;
+        let node = resv.subnode_mut(&format!("pci_boot_fb@{:x}", gpa))?;
+        node.set_prop("compatible", "droidvm,pci-boot-fb")?;
+        node.set_prop("reg", &[gpa, size])?;
+        node.set_prop("no-map", ())?;
+        let chosen = fdt.root_mut().subnode_mut("chosen")?;
+        chosen.set_prop("droidvm,gpu-boot-fb", &[gpa, size])?;
     }
 
     // The growable test pool: exists so the grow/shrink path can be exercised end to end without

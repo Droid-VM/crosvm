@@ -114,6 +114,8 @@ pub struct SystemAllocator {
     mmio_platform_address_spaces: Option<AddressAllocator>,
 
     reserved_region: Option<AddressRange>,
+    /// Optional fixed GPA range reserved for a PCI BAR4 boot framebuffer (Gunyah without simplefb).
+    pci_boot_framebuffer: Option<(u64, u64)>,
 
     // Each bus number has a AddressAllocator
     pci_allocator: BTreeMap<u8, AddressAllocator>,
@@ -209,6 +211,7 @@ impl SystemAllocator {
             },
 
             reserved_region,
+            pci_boot_framebuffer: None,
 
             irq_allocator: AddressAllocator::new(
                 AddressRange {
@@ -231,6 +234,18 @@ impl SystemAllocator {
             )?,
             next_anon_id: 0,
         })
+    }
+
+    /// Records the fixed `(gpa, size)` of a Gunyah-shared PCI BAR4 boot framebuffer so PCI BAR
+    /// allocation exposes BAR4 on `virtio-gpu` only when this region actually exists and keeps
+    /// all other 64-bit device BARs out of the dedicated `PMemAbove4G` window.
+    pub fn set_pci_boot_framebuffer(&mut self, addr: u64, size: u64) {
+        self.pci_boot_framebuffer = Some((addr, size));
+    }
+
+    /// Returns the fixed `(gpa, size)` of the PCI BAR4 boot framebuffer, if allocated.
+    pub fn pci_boot_framebuffer(&self) -> Option<(u64, u64)> {
+        self.pci_boot_framebuffer
     }
 
     /// Reserves the next available system irq number.

@@ -466,6 +466,8 @@ impl GunyahVm {
                     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
                     MemoryRegionPurpose::SharedFramebuffer => false,
                     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+                    MemoryRegionPurpose::PciBootFramebuffer => false,
+                    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
                     MemoryRegionPurpose::StaticSwiotlbRegion => false,
                 }
             } else {
@@ -720,7 +722,11 @@ impl GunyahVm {
                 // wherever they landed -- so the outcome is recorded rather than returned, and the
                 // one thing that reads it is the GPU transport that cannot survive being wrong.
                 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-                if region.options.purpose == MemoryRegionPurpose::SharedFramebuffer {
+                if matches!(
+                    region.options.purpose,
+                    MemoryRegionPurpose::SharedFramebuffer
+                        | MemoryRegionPurpose::PciBootFramebuffer
+                ) {
                     let prep =
                         prepare_shared_framebuffer(&region, cfg.prepare_lend_mthp.is_some());
                     guest_mem.set_framebuffer_prep(prep);
