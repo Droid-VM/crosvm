@@ -219,7 +219,7 @@ pub(crate) const AARCH64_TPM_CRB_SIZE: u64 = 0x1000;
 // Ensure `ShimHandoff` at offset 0 of the shared handoff region can never overlap the Start Method 8
 // TPM 2.0 CRB page placed at `TPM_CRB_SHARED_OFFSET`.
 const _: () = assert!(
-    std::mem::size_of::<abi::ShimHandoff>() <= devices::tpm_crb::TPM_CRB_SHARED_OFFSET as usize
+    std::mem::size_of::<hypervisor::gunyah_shim_abi::ShimHandoff>() <= devices::tpm_crb::TPM_CRB_SHARED_OFFSET as usize
 );
 // The GPIO controller gets one 4k page
 const AARCH64_GPIO_SIZE: u64 = 0x1000;
@@ -643,7 +643,7 @@ fn init_handoff(mem: &GuestMemory, at: GuestAddress) -> std::result::Result<(), 
     let bytes = unsafe {
         std::slice::from_raw_parts(
             &handoff as *const abi::ShimHandoff as *const u8,
-            std::mem::size_of::<abi::ShimHandoff>(),
+            std::mem::size_of::<hypervisor::gunyah_shim_abi::ShimHandoff>(),
         )
     };
     mem.write_all_at_addr(bytes, at)
