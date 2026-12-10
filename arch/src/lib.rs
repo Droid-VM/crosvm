@@ -484,6 +484,7 @@ pub struct VmComponents {
     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
     pub sve_config: SveConfig,
     pub swiotlb: Option<u64>,
+    pub tpm2_state_path: Option<PathBuf>,
     pub vcpu_affinity: Option<VcpuAffinity>,
     pub vcpu_count: usize,
     #[cfg(all(
