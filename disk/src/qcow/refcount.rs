@@ -69,7 +69,7 @@ impl RefCount {
         Ok(RefCount {
             ref_table,
             refcount_table_offset,
-            refblock_cache: CacheMap::new(50),
+            refblock_cache: CacheMap::new(256),
             refcount_block_entries,
             cluster_size,
             max_valid_cluster_offset,
@@ -140,9 +140,10 @@ impl RefCount {
     }
 
     /// Flush the dirty refcount blocks. This must be done before flushing the table that points to
-    /// the blocks.
-    pub fn flush_blocks(&mut self, raw_file: &mut QcowRawFile) -> io::Result<()> {
-        // Write out all dirty L2 tables.
+    /// the blocks. Returns true if any dirty refcount block was written.
+    pub fn flush_blocks(&mut self, raw_file: &mut QcowRawFile) -> io::Result<bool> {
+        let mut flushed = false;
+        // Write out all dirty refcount blocks.
         for (table_index, block) in self.refblock_cache.iter_mut().filter(|(_k, v)| v.dirty()) {
             let addr = self.ref_table[*table_index];
             if addr != 0 {
@@ -151,8 +152,9 @@ impl RefCount {
                 return Err(std::io::Error::from_raw_os_error(EINVAL));
             }
             block.mark_clean();
+            flushed = true;
         }
-        Ok(())
+        Ok(flushed)
     }
 
     /// Flush the refcount table that keeps the address of the refcounts blocks.
