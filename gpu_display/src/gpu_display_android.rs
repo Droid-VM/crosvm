@@ -13,10 +13,14 @@ use std::process::abort;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::slice;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use base::error;
 use base::AsRawDescriptor;
 use base::Event;
+use base::EventWaitResult;
 use base::FromRawDescriptor;
 use base::RawDescriptor;
 use base::SafeDescriptor;
@@ -348,12 +352,37 @@ impl GpuDisplaySurface for AndroidSurface {
     }
 }
 
+/// Optional native hook exported by `libcrosvm_android_display_client` to register an eventfd
+/// signaled whenever a display Surface attaches (or `-1` to unregister on drop).
+type SetConsumerEventFdFn = unsafe extern "C" fn(*mut AndroidDisplayContext, c_int);
+
+fn resolve_set_consumer_eventfd() -> Option<SetConsumerEventFdFn> {
+    // SAFETY: `dlsym` on `RTLD_DEFAULT` with a NUL-terminated symbol name returns either NULL or
+    // the matching C function pointer.
+    let sym = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"android_display_set_consumer_eventfd\0".as_ptr() as *const c_char,
+        )
+    };
+    if sym.is_null() {
+        None
+    } else {
+        // SAFETY: symbol matches the C ABI of `android_display_set_consumer_eventfd`.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, SetConsumerEventFdFn>(sym) })
+    }
+}
+
 pub struct DisplayAndroid {
     context: Rc<AndroidDisplayContextWrapper>,
     imports: Rc<RefCell<BTreeMap<u32, i64>>>,
     surfaces: BTreeMap<u32, NonNull<AndroidDisplaySurface>>,
-    /// This event is never triggered and is used solely to fulfill AsRawDescriptor.
+    /// Signaled via `android_display_set_consumer_eventfd` (when supported by the native display
+    /// client) whenever a SurfaceView attaches, waking the virtio-gpu worker's `wait_ctx` without
+    /// polling.
     event: Event,
+    set_consumer_eventfd: Option<SetConsumerEventFdFn>,
+    consumer_generation: AtomicU64,
 }
 
 impl DisplayAndroid {
@@ -366,11 +395,18 @@ impl DisplayAndroid {
         .ok_or(GpuDisplayError::Unsupported)?;
         let context = AndroidDisplayContextWrapper(context);
         let event = Event::new().map_err(|_| GpuDisplayError::CreateEvent)?;
+        let set_consumer_eventfd = resolve_set_consumer_eventfd();
+        if let Some(register_fn) = set_consumer_eventfd {
+            // SAFETY: `context` is valid and `event` outlives the registration (unregistered in Drop).
+            unsafe { register_fn(context.0.as_ptr(), event.as_raw_descriptor()) };
+        }
         Ok(DisplayAndroid {
             context: context.into(),
             imports: Rc::new(RefCell::new(BTreeMap::new())),
             surfaces: BTreeMap::new(),
             event,
+            set_consumer_eventfd,
+            consumer_generation: AtomicU64::new(0),
         })
     }
 }
@@ -378,6 +414,11 @@ impl DisplayAndroid {
 impl Drop for DisplayAndroid {
     fn drop(&mut self) {
         let context = self.context.0.as_ptr();
+        if let Some(register_fn) = self.set_consumer_eventfd {
+            // SAFETY: unregister before `self.event` is closed so the binder thread never writes to
+            // a closed descriptor.
+            unsafe { register_fn(context, -1) };
+        }
         let imports = std::mem::take(&mut *self.imports.borrow_mut());
         for raw_handle in imports.into_values() {
             // SAFETY: every handle was created by the matching native import call and is
@@ -388,6 +429,15 @@ impl Drop for DisplayAndroid {
 }
 
 impl DisplayT for DisplayAndroid {
+    fn flush(&self) {
+        if let Ok(EventWaitResult::Signaled) = self.event.wait_timeout(Duration::ZERO) {
+            self.consumer_generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn consumer_generation(&self) -> u64 {
+        self.consumer_generation.load(Ordering::Relaxed)
+    }
     fn is_dmabuf_import_supported(&mut self) -> bool {
         // SAFETY: context is a live opaque handle owned by this DisplayAndroid.
         unsafe { android_display_is_vulkan_blit_available(self.context.0.as_ptr()) }

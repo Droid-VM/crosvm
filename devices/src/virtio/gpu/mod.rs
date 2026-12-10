@@ -1511,6 +1511,9 @@ impl Worker {
         // might be handled first instead of the other way around.  In practice, the cursor queue
         // isn't used so this isn't a huge issue.
 
+        let (mut last_has_consumer, mut last_consumer_gen) =
+            self.state.virtio_gpu.display_consumer_state();
+
         loop {
             // A pending flip fence bounds the wait: its fd wakes us the moment the display is
             // done, and the deadline turns a fence that never fires into a bounded hiccup
@@ -1641,6 +1644,17 @@ impl Worker {
                     }
                     ProcessDisplayResult::Success => (),
                 };
+            }
+
+            // Re-present active scanouts when a display consumer attaches (woken via
+            // WorkerToken::Display's Event in wait_ctx, with zero polling while idle).
+            let (has_consumer, consumer_gen) = self.state.virtio_gpu.display_consumer_state();
+            let consumer_reattached =
+                has_consumer && (!last_has_consumer || consumer_gen != last_consumer_gen);
+            last_has_consumer = has_consumer;
+            last_consumer_gen = consumer_gen;
+            if consumer_reattached {
+                self.state.virtio_gpu.re_present_scanouts();
             }
 
             if ctrl_available
