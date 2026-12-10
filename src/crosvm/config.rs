@@ -1174,9 +1174,9 @@ pub struct Config {
     pub sve: Option<SveConfig>,
     pub swap_dir: Option<PathBuf>,
     pub swiotlb: Option<u64>,
-    pub tpm2_state_path: Option<PathBuf>,
     #[cfg(target_os = "android")]
     pub task_profiles: Vec<String>,
+    pub tpm2_state_path: Option<PathBuf>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub unmap_guest_memory_on_fork: bool,
     pub usb: bool,

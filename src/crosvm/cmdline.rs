@@ -2544,12 +2544,6 @@ pub struct RunCommand {
     pub swiotlb: Option<u64>,
 
     #[argh(option, arg_name = "PATH")]
-    #[serde(skip)]
-    #[merge(strategy = overwrite_option)]
-    /// enable the TPM 2.0 CRB MMIO / StartMethod=8 device and persist NVRAM state at PATH
-    pub tpm2_state_path: Option<PathBuf>,
-
-    #[argh(option, arg_name = "PATH")]
     #[serde(skip)] // TODO(b/255223604)
     #[merge(strategy = append)]
     /// path to a socket from where to read switch input events and write status updates to
@@ -2584,6 +2578,12 @@ pub struct RunCommand {
     /// comma-separated names of the task profiles to apply to all threads in crosvm including the
     /// vCPU threads
     pub task_profiles: Vec<String>,
+
+    #[argh(option, arg_name = "PATH")]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// enable the TPM 2.0 CRB MMIO / StartMethod=8 device and persist NVRAM state at PATH
+    pub tpm2_state_path: Option<PathBuf>,
 
     #[argh(
         option,
