@@ -372,6 +372,8 @@ impl PackedQueue {
 
     /// Returns if the queue should have an interrupt sent based on its state.
     fn queue_wants_interrupt(&mut self) -> bool {
+        let old = self.signalled_used_index;
+        self.signalled_used_index = self.use_index;
         let driver_event = self.get_driver_event();
         match driver_event.notification_type() {
             PackedNotificationType::Enable => true,
@@ -382,27 +384,29 @@ impl PackedQueue {
                     return true;
                 }
 
-                // Reserved current use_index for next notify
-                let old = self.signalled_used_index;
-                self.signalled_used_index = self.use_index;
-
-                // Get desc_event_off and desc_event_wrap from driver event suppress area
+                // Get desc_event_off and desc_event_wrap from driver event suppress area.
+                // Map old, new, and event onto a linear timeline of length 2 * size where
+                // new lies in [size, 2 * size) so wrap-around across any ring size is exact.
                 let event_index: PackedQueueIndex = PackedQueueIndex::new_from_desc(desc);
-
-                let event_idx = event_index.index;
-                let old_idx = old.index;
-                let new_idx = self.use_index.index;
-
-                // In qemu's implementation, there's an additional calculation,
-                // need to verify its correctness.
-                // if event_index.wrap_counter != self.use_index.wrap_counter {
-                //     event_idx -= self.size() as u16;
-                // }
-
-                (new_idx - event_idx - Wrapping(1)) < (new_idx - old_idx)
+                let size = self.size as i32;
+                let new_lin = self.use_index.index.0 as i32 + size;
+                let old_lin = if old.wrap_counter == self.use_index.wrap_counter {
+                    old.index.0 as i32 + size
+                } else {
+                    old.index.0 as i32
+                };
+                if new_lin < old_lin {
+                    // Wrapped past a full ring since the previous signal check.
+                    return true;
+                }
+                let event_lin = if event_index.wrap_counter == self.use_index.wrap_counter {
+                    event_index.index.0 as i32 + size
+                } else {
+                    event_index.index.0 as i32
+                };
+                old_lin <= event_lin && event_lin < new_lin
             }
-        };
-        true
+        }
     }
 
     /// inject interrupt into guest on this queue
