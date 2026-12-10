@@ -4,10 +4,12 @@
 
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use base::sched_attr;
@@ -46,6 +48,37 @@ const VCPUFREQ_FREQTBL_SEL: u32 = 0xc;
 const VCPUFREQ_FREQTBL_RD: u32 = 0x10;
 const VCPUFREQ_PERF_DOMAIN: u32 = 0x14;
 
+// Extended ACPI CPPC v3 MMIO registers (within the same 4 KiB per-vCPU page,
+// 100% backward-compatible with Linux qemu,virtual-cpufreq using 0x00..0x14).
+const VCPUFREQ_REF_COUNTER_LO: u32 = 0x20;
+const VCPUFREQ_REF_COUNTER_HI: u32 = 0x24;
+const VCPUFREQ_DELIV_COUNTER_LO: u32 = 0x28;
+const VCPUFREQ_DELIV_COUNTER_HI: u32 = 0x2c;
+const VCPUFREQ_PERF_LIMITED: u32 = 0x30;
+const VCPUFREQ_PCPU_FMAX: u32 = 0x34;
+const VCPUFREQ_PCPU_FMIN: u32 = 0x38;
+
+const MAX_VCPUS_TID: usize = 64;
+const ZERO_TID: AtomicI32 = AtomicI32::new(0);
+static VCPU_TIDS: [AtomicI32; MAX_VCPUS_TID] = [ZERO_TID; MAX_VCPUS_TID];
+
+/// Register a vCPU thread's Linux kernel TID so cross-vCPU CPPC writes
+/// (e.g. Windows PPM running on vCPU 0 updating vCPU 7's DesiredPerformance)
+/// apply uclamp.min to the exact target vCPU thread.
+pub fn register_virtcpufreq_vcpu_tid(vcpu_id: usize, tid: i32) {
+    if vcpu_id < MAX_VCPUS_TID {
+        VCPU_TIDS[vcpu_id].store(tid, Ordering::Release);
+    }
+}
+
+fn get_virtcpufreq_vcpu_tid(vcpu_id: usize) -> i32 {
+    if vcpu_id < MAX_VCPUS_TID {
+        VCPU_TIDS[vcpu_id].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
 const SCHED_FLAG_KEEP_ALL: u64 = SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS;
 const SCHED_CAPACITY_SCALE: u32 = 1024;
 
@@ -55,8 +88,10 @@ const TIMER_OVERHEAD_US: u32 = 15;
 
 /// Upstream linux compatible version of the virtual cpufreq interface
 pub struct VirtCpufreqV2 {
+    vcpu_id: usize,
     vcpu_freq_table: Vec<u32>,
     pcpu_fmax: u32,
+    pcpu_fmin: u32,
     pcpu_capacity: u32,
     pcpu: u32,
     util_factor: u32,
@@ -81,6 +116,15 @@ pub struct VirtCpufreqV2 {
     //TODO: Put the shared_domain_members in a struct
     shared_domain_vcpus: Vec<usize>,
     shared_domain_perf: Arc<AtomicU32>,
+    // ACPI CPPC v3 hardware-backed counter state
+    last_sample: Instant,
+    last_freq_poll: Instant,
+    cached_cur_freq_khz: u32,
+    ref_counter: u64,
+    deliv_counter: u64,
+    perf_limited: u32,
+    desired_perf: u32,
+    last_applied_util: u32,
 }
 
 fn get_cpu_info(cpu_id: u32, property: &str) -> Result<u32, Error> {
@@ -122,6 +166,7 @@ fn get_cpu_util_factor(cpu_id: u32) -> Result<u32, Error> {
 
 impl VirtCpufreqV2 {
     pub fn new(
+        vcpu_id: usize,
         pcpu: u32,
         vcpu_freq_table: Vec<u32>,
         vcpu_domain_path: Option<PathBuf>,
@@ -134,6 +179,7 @@ impl VirtCpufreqV2 {
     ) -> Self {
         let pcpu_capacity = get_cpu_capacity(pcpu).expect("Error reading capacity");
         let pcpu_fmax = get_cpu_maxfreq_khz(pcpu).expect("Error reading max freq");
+        let pcpu_fmin = get_cpu_minfreq_khz(pcpu).expect("Error reading min freq");
         let util_factor = get_cpu_util_factor(pcpu).expect("Error getting util factor");
         let freqtbl_sel = 0;
         let mut domain_uclamp_min = None;
@@ -146,8 +192,7 @@ impl VirtCpufreqV2 {
         let vcpu_relative_capacity =
             u32::try_from(u64::from(vcpu_capacity) * u64::from(pcpu_fmax) / u64::from(vcpu_fmax))
                 .unwrap();
-        let pcpu_min_cap =
-            get_cpu_minfreq_khz(pcpu).expect("Error reading min freq") * pcpu_capacity / pcpu_fmax;
+        let pcpu_min_cap = pcpu_fmin * pcpu_capacity / pcpu_fmax;
 
         if let Some(cgroup_path) = &vcpu_domain_path {
             domain_uclamp_min = Some(
@@ -170,9 +215,13 @@ impl VirtCpufreqV2 {
             );
         }
 
+        let now = Instant::now();
+        let cur_freq = get_cpu_curfreq_khz(pcpu).unwrap_or(pcpu_fmax);
         VirtCpufreqV2 {
+            vcpu_id,
             vcpu_freq_table,
             pcpu_fmax,
+            pcpu_fmin,
             pcpu_capacity,
             pcpu,
             util_factor,
@@ -190,6 +239,34 @@ impl VirtCpufreqV2 {
             largest_pcpu_idx,
             shared_domain_vcpus,
             shared_domain_perf,
+            last_sample: now,
+            last_freq_poll: now,
+            cached_cur_freq_khz: cur_freq,
+            ref_counter: 0,
+            deliv_counter: 0,
+            perf_limited: 0,
+            desired_perf: pcpu_fmax,
+            last_applied_util: u32::MAX,
+        }
+    }
+
+    fn update_cppc_counters(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_freq_poll) >= Duration::from_millis(5) {
+            if let Ok(freq) = get_cpu_curfreq_khz(self.pcpu) {
+                self.cached_cur_freq_khz = freq;
+            }
+            self.last_freq_poll = now;
+        }
+        let dt_ns = now.duration_since(self.last_sample).as_nanos();
+        if dt_ns > 0 {
+            let ref_delta = (dt_ns * u128::from(self.pcpu_fmax)) / 1_000_000;
+            let deliv_delta = (dt_ns * u128::from(self.cached_cur_freq_khz)) / 1_000_000;
+            if ref_delta > 0 {
+                self.ref_counter = self.ref_counter.wrapping_add(ref_delta as u64);
+                self.deliv_counter = self.deliv_counter.wrapping_add(deliv_delta as u64);
+                self.last_sample = now;
+            }
         }
     }
 }
@@ -204,9 +281,28 @@ impl BusDevice for VirtCpufreqV2 {
     }
 
     fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        if data.len() == std::mem::size_of::<u64>() {
+            let val64 = match info.offset as u32 {
+                VCPUFREQ_REF_COUNTER_LO => {
+                    self.update_cppc_counters();
+                    self.ref_counter
+                }
+                VCPUFREQ_DELIV_COUNTER_LO => {
+                    self.update_cppc_counters();
+                    self.deliv_counter
+                }
+                _ => {
+                    warn!("{}: unsupported 8-byte read address {}", self.debug_label(), info);
+                    return;
+                }
+            };
+            data.copy_from_slice(&val64.to_ne_bytes());
+            return;
+        }
+
         if data.len() != std::mem::size_of::<u32>() {
             warn!(
-                "{}: unsupported read length {}, only support 4bytes read",
+                "{}: unsupported read length {}, only support 4 or 8 bytes read",
                 self.debug_label(),
                 data.len()
             );
@@ -229,12 +325,26 @@ impl BusDevice for VirtCpufreqV2 {
                     }
                 }
             }
+            VCPUFREQ_SET_PERF => self.desired_perf,
             VCPUFREQ_FREQTBL_LEN => self.vcpu_freq_table.len() as u32,
             VCPUFREQ_PERF_DOMAIN => self.vcpu_domain,
             VCPUFREQ_FREQTBL_RD => *self
                 .vcpu_freq_table
                 .get(self.freqtbl_sel as usize)
                 .unwrap_or(&0),
+            VCPUFREQ_REF_COUNTER_LO => {
+                self.update_cppc_counters();
+                self.ref_counter as u32
+            }
+            VCPUFREQ_REF_COUNTER_HI => (self.ref_counter >> 32) as u32,
+            VCPUFREQ_DELIV_COUNTER_LO => {
+                self.update_cppc_counters();
+                self.deliv_counter as u32
+            }
+            VCPUFREQ_DELIV_COUNTER_HI => (self.deliv_counter >> 32) as u32,
+            VCPUFREQ_PERF_LIMITED => self.perf_limited,
+            VCPUFREQ_PCPU_FMAX => self.pcpu_fmax,
+            VCPUFREQ_PCPU_FMIN => self.pcpu_fmin,
             _ => {
                 warn!("{}: unsupported read address {}", self.debug_label(), info);
                 return;
@@ -260,18 +370,40 @@ impl BusDevice for VirtCpufreqV2 {
 
         match info.offset as u32 {
             VCPUFREQ_SET_PERF => {
-                // Util margin depends on the cpufreq governor on the host
-                let util_raw = match u32::try_from(
-                    u64::from(self.vcpu_capacity) * u64::from(val) / u64::from(self.vcpu_fmax),
-                ) {
-                    Ok(util) => util,
-                    Err(e) => {
-                        warn!("Potential overflow {:#}", e);
-                        SCHED_CAPACITY_SCALE
+                self.desired_perf = val;
+                // On phone mode (!throttle_cpu, vCPUs pinned 1:1 to all host pCPUs):
+                // map guest kHz request directly onto the physical core's capacity so
+                // idle requests drop uclamp.min to 0 (staying cool) while max requests
+                // push uclamp.min to 1024 for immediate full-clock boost on WALT/schedutil.
+                let (util_raw, util) = if !self.throttle_cpu {
+                    if val <= self.pcpu_fmin {
+                        (0u32, 0u32)
+                    } else if val >= self.pcpu_fmax || val >= self.vcpu_fmax {
+                        (self.pcpu_capacity, SCHED_CAPACITY_SCALE)
+                    } else {
+                        let u = u32::try_from(
+                            u64::from(self.pcpu_capacity) * u64::from(val)
+                                / u64::from(self.pcpu_fmax),
+                        )
+                        .unwrap_or(SCHED_CAPACITY_SCALE)
+                        .clamp(1, SCHED_CAPACITY_SCALE);
+                        let u_scaled = (u * self.util_factor / CPUFREQ_GOV_SCALE_FACTOR_DEFAULT)
+                            .clamp(1, SCHED_CAPACITY_SCALE);
+                        (u, u_scaled)
                     }
+                } else {
+                    let u_raw = match u32::try_from(
+                        u64::from(self.vcpu_capacity) * u64::from(val) / u64::from(self.vcpu_fmax),
+                    ) {
+                        Ok(util) => util,
+                        Err(e) => {
+                            warn!("Potential overflow {:#}", e);
+                            SCHED_CAPACITY_SCALE
+                        }
+                    };
+                    let u_scaled = u_raw * self.util_factor / CPUFREQ_GOV_SCALE_FACTOR_DEFAULT;
+                    (u_raw, u_scaled)
                 };
-
-                let util = util_raw * self.util_factor / CPUFREQ_GOV_SCALE_FACTOR_DEFAULT;
 
                 if let (Some(domain_uclamp_min), Some(domain_uclamp_max)) =
                     (&mut self.domain_uclamp_min, &mut self.domain_uclamp_max)
@@ -288,7 +420,7 @@ impl BusDevice for VirtCpufreqV2 {
                     if let Err(e) = domain_uclamp_min.write(&val_formatted) {
                         warn!("Error setting uclamp_min: {:#}", e);
                     }
-                } else {
+                } else if util != self.last_applied_util {
                     let mut sched_attr = sched_attr::default();
                     sched_attr.sched_flags = SCHED_FLAG_KEEP_ALL
                         | SCHED_FLAG_UTIL_CLAMP_MIN
@@ -302,8 +434,17 @@ impl BusDevice for VirtCpufreqV2 {
                         sched_attr.sched_util_max = SCHED_CAPACITY_SCALE;
                     }
 
-                    if let Err(e) = sched_setattr(0, &mut sched_attr, 0) {
-                        panic!("{}: Error setting util value: {:#}", self.debug_label(), e);
+                    let target_tid = get_virtcpufreq_vcpu_tid(self.vcpu_id);
+                    if let Err(e) = sched_setattr(target_tid, &mut sched_attr, 0) {
+                        warn!(
+                            "{}: Error setting util={} on tid {}: {:#}",
+                            self.debug_label(),
+                            util,
+                            target_tid,
+                            e
+                        );
+                    } else {
+                        self.last_applied_util = util;
                     }
                 }
 
@@ -348,8 +489,9 @@ impl BusDevice for VirtCpufreqV2 {
                 }
             }
             VCPUFREQ_FREQTBL_SEL => self.freqtbl_sel = val,
+            VCPUFREQ_PERF_LIMITED => self.perf_limited = 0,
             _ => {
-                warn!("{}: unsupported read address {}", self.debug_label(), info);
+                warn!("{}: unsupported write address {}", self.debug_label(), info);
             }
         }
     }
