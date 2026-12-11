@@ -1095,22 +1095,27 @@ impl GunyahVm {
 
             // DROIDVM_SHIM_PARCEL_MB: hand the window over in parcels of at most this many MiB.
             //
-            // Zero, the default, means one parcel however big the window is. It is worth a knob
-            // because the cost of building a parcel is not the same everywhere: on android14-6.1
-            // the resource manager assembles it from every folio there and then (~3.4 s for
-            // 4 GiB), while the 6.12 driver demand-pages it (~60 ms). Splitting spends memparcels
-            // -- MAX_MEMPARCEL_PER_VM is 1024 for the whole VM, shared with Android's own -- and
-            // buys nothing unless something is measured to be faster for it, so nobody gets it
-            // without asking.
-            let chunk = std::env::var("DROIDVM_SHIM_PARCEL_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|mb| mb << 20)
-                .filter(|c| *c != 0)
-                // A parcel is built out of folios; a chunk that is not a whole number of them
-                // would hand the guest a boundary in the middle of one.
-                .map(|c| c.next_multiple_of(2 << 20).min(size))
-                .unwrap_or(size);
+            // On android14-6.1 (pre-6.6 Gunyah RM), a single >4 GiB memparcel can exhaust RM/DMA
+            // assembly buffers or trigger host watchdog hangs when starting 8 GiB+ VMs, so default
+            // to 2048 MiB parcels when unset on pre-6.6 hosts (explicit 0 still forces one parcel).
+            // On 6.6+/6.12 hosts, demand-paged parcels default to one parcel unless overridden.
+            let default_chunk = if host_kernel_pre_6_6() {
+                (2048u64 << 20).min(size)
+            } else {
+                size
+            };
+            let chunk = match std::env::var("DROIDVM_SHIM_PARCEL_MB") {
+                Ok(v) => v
+                    .parse::<u64>()
+                    .ok()
+                    .map(|mb| mb << 20)
+                    .filter(|c| *c != 0)
+                    // A parcel is built out of folios; a chunk that is not a whole number of them
+                    // would hand the guest a boundary in the middle of one.
+                    .map(|c| c.next_multiple_of(2 << 20).min(size))
+                    .unwrap_or(size),
+                Err(_) => default_chunk,
+            };
             let nparcels = size.div_ceil(chunk);
             if nparcels > abi::SHIM_MAX_PARCELS as u64 {
                 base::error!(
