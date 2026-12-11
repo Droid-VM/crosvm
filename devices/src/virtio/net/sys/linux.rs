@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 use std::io;
+use std::io::Read;
+use std::io::Write;
 use std::result;
 
 use base::error;
@@ -17,7 +19,12 @@ use virtio_sys::virtio_net::virtio_net_hdr_v1;
 use super::super::super::net::NetError;
 use super::super::super::net::Token;
 use super::super::super::net::Worker;
+use super::super::super::DescriptorChain;
 use super::super::super::Queue;
+
+const VIRTIO_NET_HDR_SIZE: usize = std::mem::size_of::<virtio_net_hdr_v1>();
+// Offset of `num_buffers: __virtio16` inside `struct virtio_net_hdr_v1`.
+const VIRTIO_NET_HDR_NUM_BUFFERS_OFF: usize = 10;
 
 // Ensure that the tap interface has the correct flags and sets the offload and VNET header size
 // to the appropriate values.
@@ -133,7 +140,130 @@ pub fn process_rx<T: TapT>(rx_queue: &mut Queue, mut tap: &mut T) -> result::Res
     }
 }
 
+fn process_rx_mrg<T: TapT>(
+    rx_queue: &mut Queue,
+    tap: &mut T,
+    rx_buf: &mut [u8],
+    pending_rx_len: &mut usize,
+    pending_rx_cap: &mut usize,
+    pending_rx_chains: &mut Vec<DescriptorChain>,
+) -> result::Result<(), NetError> {
+    let mut needs_interrupt = false;
+    let mut exhausted_queue = false;
+
+    loop {
+        if *pending_rx_len == 0 {
+            if rx_queue.peek().is_none() {
+                exhausted_queue = true;
+                break;
+            }
+
+            match tap.read(rx_buf) {
+                Ok(0) => break,
+                Ok(n) if n < VIRTIO_NET_HDR_SIZE => {
+                    warn!("net: rx: ignoring runt tap frame ({n} bytes)");
+                    continue;
+                }
+                Ok(n) => {
+                    *pending_rx_len = n;
+                    *pending_rx_cap = 0;
+                    pending_rx_chains.clear();
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    warn!("net: rx: failed to read tap: {}", e);
+                    if needs_interrupt {
+                        rx_queue.trigger_interrupt();
+                    }
+                    return Err(NetError::WriteBuffer(e));
+                }
+            }
+        }
+
+        while *pending_rx_cap < *pending_rx_len {
+            match rx_queue.pop() {
+                Some(chain) => {
+                    let cap = chain.writer.available_bytes();
+                    if cap == 0 {
+                        rx_queue.add_used(chain, 0);
+                        needs_interrupt = true;
+                        continue;
+                    }
+                    *pending_rx_cap = pending_rx_cap.saturating_add(cap);
+                    pending_rx_chains.push(chain);
+                }
+                None => {
+                    exhausted_queue = true;
+                    break;
+                }
+            }
+        }
+
+        if *pending_rx_cap < *pending_rx_len {
+            // Keep the buffered frame and popped chains until the guest refills rx_queue.
+            break;
+        }
+
+        let frame_len = *pending_rx_len;
+        let num_buffers = pending_rx_chains.len();
+        if num_buffers > u16::MAX as usize {
+            warn!("net: rx: frame required {num_buffers} buffers (> u16::MAX), dropping");
+            for chain in pending_rx_chains.drain(..) {
+                rx_queue.add_used(chain, 0);
+            }
+            *pending_rx_len = 0;
+            *pending_rx_cap = 0;
+            needs_interrupt = true;
+            continue;
+        }
+
+        // VirtIO 1.2 §5.1.6.3: set num_buffers in the first buffer's virtio_net_hdr_v1.
+        let num_bufs_le = (num_buffers as u16).to_le_bytes();
+        rx_buf[VIRTIO_NET_HDR_NUM_BUFFERS_OFF..VIRTIO_NET_HDR_NUM_BUFFERS_OFF + 2]
+            .copy_from_slice(&num_bufs_le);
+
+        let mut offset = 0usize;
+        let mut write_err: Option<io::Error> = None;
+        for mut chain in pending_rx_chains.drain(..) {
+            if write_err.is_none() && offset < frame_len {
+                let to_write = (frame_len - offset).min(chain.writer.available_bytes());
+                if let Err(e) = chain.writer.write_all(&rx_buf[offset..offset + to_write]) {
+                    warn!("net: rx: failed to write mrg slice: {}", e);
+                    write_err = Some(e);
+                } else {
+                    offset += to_write;
+                }
+            }
+            let written = chain.writer.bytes_written() as u32;
+            rx_queue.add_used(chain, written);
+        }
+
+        *pending_rx_len = 0;
+        *pending_rx_cap = 0;
+        needs_interrupt = true;
+        cros_tracing::trace_simple_print!("{frame_len} bytes read from tap ({num_buffers} bufs)");
+
+        if let Some(e) = write_err {
+            if needs_interrupt {
+                rx_queue.trigger_interrupt();
+            }
+            return Err(NetError::WriteBuffer(e));
+        }
+    }
+
+    if needs_interrupt {
+        rx_queue.trigger_interrupt();
+    }
+
+    if exhausted_queue {
+        Err(NetError::RxDescriptorsExhausted)
+    } else {
+        Ok(())
+    }
+}
+
 pub fn process_tx<T: TapT>(tx_queue: &mut Queue, mut tap: &mut T) {
+    let mut needs_interrupt = false;
     while let Some(mut desc_chain) = tx_queue.pop() {
         let reader = &mut desc_chain.reader;
         let expected_count = reader.available_bytes();
@@ -153,9 +283,12 @@ pub fn process_tx<T: TapT>(tx_queue: &mut Queue, mut tap: &mut T) {
         }
 
         tx_queue.add_used(desc_chain, 0);
+        needs_interrupt = true;
     }
 
-    tx_queue.trigger_interrupt();
+    if needs_interrupt {
+        tx_queue.trigger_interrupt();
+    }
 }
 
 impl<T> Worker<T>
@@ -165,13 +298,17 @@ where
     pub(in crate::virtio) fn handle_rx_token(
         &mut self,
         wait_ctx: &WaitContext<Token>,
+        tap_polling_enabled: &mut bool,
     ) -> result::Result<(), NetError> {
         match self.process_rx() {
             Ok(()) => Ok(()),
             Err(NetError::RxDescriptorsExhausted) => {
-                wait_ctx
-                    .modify(&self.tap, EventType::None, Token::RxTap)
-                    .map_err(NetError::WaitContextDisableTap)?;
+                if *tap_polling_enabled {
+                    wait_ctx
+                        .modify(&self.tap, EventType::None, Token::RxTap)
+                        .map_err(NetError::WaitContextDisableTap)?;
+                    *tap_polling_enabled = false;
+                }
                 Ok(())
             }
             Err(e) => Err(e),
@@ -180,16 +317,43 @@ where
     pub(in crate::virtio) fn handle_rx_queue(
         &mut self,
         wait_ctx: &WaitContext<Token>,
-        tap_polling_enabled: bool,
+        tap_polling_enabled: &mut bool,
     ) -> result::Result<(), NetError> {
-        if !tap_polling_enabled {
+        if self.pending_rx_len > 0 {
+            match self.process_rx() {
+                Ok(()) => {}
+                Err(NetError::RxDescriptorsExhausted) => {
+                    if *tap_polling_enabled {
+                        wait_ctx
+                            .modify(&self.tap, EventType::None, Token::RxTap)
+                            .map_err(NetError::WaitContextDisableTap)?;
+                        *tap_polling_enabled = false;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !*tap_polling_enabled {
             wait_ctx
                 .modify(&self.tap, EventType::Read, Token::RxTap)
                 .map_err(NetError::WaitContextEnableTap)?;
+            *tap_polling_enabled = true;
         }
         Ok(())
     }
     pub(super) fn process_rx(&mut self) -> result::Result<(), NetError> {
-        process_rx(&mut self.rx_queue, &mut self.tap)
+        if self.acked_features & (1 << virtio_net::VIRTIO_NET_F_MRG_RXBUF) != 0 {
+            process_rx_mrg(
+                &mut self.rx_queue,
+                &mut self.tap,
+                &mut self.rx_buf,
+                &mut self.pending_rx_len,
+                &mut self.pending_rx_cap,
+                &mut self.pending_rx_chains,
+            )
+        } else {
+            process_rx(&mut self.rx_queue, &mut self.tap)
+        }
     }
 }

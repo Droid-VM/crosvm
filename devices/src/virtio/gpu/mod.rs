@@ -104,7 +104,8 @@ use crate::PciAddress;
 
 // First queue is for virtio gpu commands. Second queue is for cursor commands, which we expect
 // there to be fewer of.
-const QUEUE_SIZES: &[u16] = &[512, 16];
+// Control queue sized at 1024 to absorb 3D frame bursts without guest stalls.
+const QUEUE_SIZES: &[u16] = &[1024, 16];
 
 /// Most `virtio_gpu_mem_entry` records this will build a list from in one command.
 ///

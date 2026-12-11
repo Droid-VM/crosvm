@@ -28,6 +28,9 @@ fn block_option_lock_default() -> bool {
 fn block_option_block_size_default() -> u32 {
     512
 }
+fn block_option_packed_queue_default() -> bool {
+    true
+}
 // TODO(b/237829580): Move to sys module once virtio block sys is refactored to
 // match the style guide.
 #[cfg(windows)]
@@ -125,9 +128,9 @@ pub struct DiskOption {
     /// precedence over the async executor kind specified by the subcommand's option.
     /// If None, the default or the specified by the subcommand's option would be used.
     pub async_executor: Option<ExecutorKind>,
-    #[serde(default)]
-    //Option to choose virtqueue type. If true, use the packed virtqueue. If false
-    //or by default, use split virtqueue
+    #[serde(default = "block_option_packed_queue_default")]
+    // Option to choose virtqueue type. Advertises VIRTIO_F_RING_PACKED by default
+    // (guests that do not negotiate it fall back cleanly to split virtqueue).
     pub packed_queue: bool,
 
     /// Number of entries in each of this device's virtqueues. Must be a power of two.
@@ -166,7 +169,7 @@ impl Default for DiskOption {
             io_concurrency: block_option_io_concurrency_default(),
             multiple_workers: false,
             async_executor: None,
-            packed_queue: false,
+            packed_queue: block_option_packed_queue_default(),
             queue_size: None,
             bootindex: None,
             pci_address: None,

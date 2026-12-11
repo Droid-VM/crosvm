@@ -207,6 +207,7 @@ where
     pub(in crate::virtio) fn handle_rx_token(
         &mut self,
         wait_ctx: &WaitContext<Token>,
+        _tap_polling_enabled: &mut bool,
     ) -> result::Result<(), NetError> {
         let mut needs_interrupt = false;
         // Process a deferred frame first if available. Don't read from tap again
@@ -235,7 +236,7 @@ where
     pub(in crate::virtio) fn handle_rx_queue(
         &mut self,
         wait_ctx: &WaitContext<Token>,
-        _tap_polling_enabled: bool,
+        _tap_polling_enabled: &mut bool,
     ) -> result::Result<(), NetError> {
         // There should be a buffer available now to receive the frame into.
         if self.deferred_rx && rx_single_frame(&mut self.rx_queue, &mut self.rx_buf, self.rx_count)
