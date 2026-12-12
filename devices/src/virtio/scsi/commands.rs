@@ -1360,11 +1360,17 @@ impl ReadToc {
     fn write_address(dst: &mut [u8], address: u64, msf: bool) {
         if msf {
             // The address is minutes:seconds:frames, preceded by a reserved byte.
-            let frames = address + 150;
-            dst[0] = 0;
-            dst[1] = (frames / (75 * 60)) as u8;
-            dst[2] = ((frames / 75) % 60) as u8;
-            dst[3] = (frames % 75) as u8;
+            // Clamp to the maximum representable MSF (255:59:74) so large DVD ISOs don't wrap.
+            const MAX_MSF_FRAMES: u64 = 256 * 60 * 75;
+            let frames = address.saturating_add(150);
+            if frames >= MAX_MSF_FRAMES {
+                dst.copy_from_slice(&[0, 0xff, 0x3b, 0x4a]);
+            } else {
+                dst[0] = 0;
+                dst[1] = (frames / (75 * 60)) as u8;
+                dst[2] = ((frames / 75) % 60) as u8;
+                dst[3] = (frames % 75) as u8;
+            }
         } else {
             dst.copy_from_slice(&(address as u32).to_be_bytes());
         }
@@ -1406,6 +1412,9 @@ impl ReadToc {
 
     fn emulate(&self, writer: &mut Writer, dev: &AsyncLogicalUnit) -> Result<(), ExecuteError> {
         let _trace = cros_tracing::trace_event!(VirtioScsi, "READ_TOC");
+        if dev.device_type != ScsiDeviceType::Cdrom {
+            return Err(ExecuteError::InvalidField);
+        }
         let mut outbuf = [0u8; 4096];
         let len = match self.format() {
             0 => Self::build_toc(dev, self.msf(), self.start_track, &mut outbuf)?,
@@ -1430,19 +1439,36 @@ impl ReadToc {
 #[repr(C, packed)]
 pub struct GetConfiguration {
     opcode: u8,
-    _reserved: u8,
-    _starting_feature_bytes: [u8; 2],
-    _reserved2: [u8; 3],
+    rt_field: u8,
+    starting_feature_bytes: [u8; 2],
+    _reserved: [u8; 3],
     alloc_len_bytes: [u8; 2],
     control: u8,
 }
 
 impl GetConfiguration {
+    fn rt(&self) -> u8 {
+        self.rt_field & 0x03
+    }
+
+    fn starting_feature(&self) -> u16 {
+        u16::from_be_bytes(self.starting_feature_bytes)
+    }
+
+    fn alloc_len(&self) -> usize {
+        u16::from_be_bytes(self.alloc_len_bytes) as usize
+    }
+
     fn emulate(&self, writer: &mut Writer, dev: &AsyncLogicalUnit) -> Result<(), ExecuteError> {
         let _trace = cros_tracing::trace_event!(VirtioScsi, "GET_CONFIGURATION");
         if dev.device_type != ScsiDeviceType::Cdrom {
             return Err(ExecuteError::InvalidField);
         }
+        let rt = self.rt();
+        if rt > 2 {
+            return Err(ExecuteError::InvalidField);
+        }
+        let starting_feature = self.starting_feature();
         const MMC_PROFILE_CD_ROM: u16 = 0x0008;
         const MMC_PROFILE_DVD_ROM: u16 = 0x0010;
         let total_bytes = dev.max_lba.saturating_mul(dev.block_size as u64);
@@ -1453,29 +1479,50 @@ impl GetConfiguration {
             MMC_PROFILE_CD_ROM
         };
         let mut outbuf = [0u8; 40];
-        outbuf[0..4].copy_from_slice(&36u32.to_be_bytes());
         outbuf[6..8].copy_from_slice(&current_profile.to_be_bytes());
-        // Feature 0x0000: profile list.
-        outbuf[10] = 0x03; // persistent, current
-        outbuf[11] = 8; // two profiles
-        outbuf[12..14].copy_from_slice(&MMC_PROFILE_DVD_ROM.to_be_bytes());
-        outbuf[14] = (current_profile == MMC_PROFILE_DVD_ROM) as u8;
-        outbuf[16..18].copy_from_slice(&MMC_PROFILE_CD_ROM.to_be_bytes());
-        outbuf[18] = (current_profile == MMC_PROFILE_CD_ROM) as u8;
-        // Feature 0x0001: core.
-        outbuf[20..22].copy_from_slice(&1u16.to_be_bytes());
-        outbuf[22] = 0x0b; // version 2, persistent, current
-        outbuf[23] = 8;
-        outbuf[24..28].copy_from_slice(&1u32.to_be_bytes()); // SCSI interface
-        outbuf[28] = 1; // DBE = 1, mandatory
-        // Feature 0x0003: removable medium.
-        outbuf[32..34].copy_from_slice(&3u16.to_be_bytes());
-        outbuf[34] = 0x0b;
-        outbuf[35] = 4;
-        outbuf[36] = 0x39; // tray, load/eject, lockable
-        let alloc_len = u16::from_be_bytes(self.alloc_len_bytes) as usize;
+        let mut idx = 8;
+
+        let include_feature = |code: u16, is_current: bool| -> bool {
+            match rt {
+                0 => code >= starting_feature,
+                1 => code >= starting_feature && is_current,
+                2 => code == starting_feature,
+                _ => unreachable!(),
+            }
+        };
+
+        // Feature 0x0000: profile list (persistent, current).
+        if include_feature(0x0000, true) {
+            outbuf[idx..idx + 2].copy_from_slice(&0x0000u16.to_be_bytes());
+            outbuf[idx + 2] = 0x03; // persistent, current
+            outbuf[idx + 3] = 8; // two profiles
+            outbuf[idx + 4..idx + 6].copy_from_slice(&MMC_PROFILE_DVD_ROM.to_be_bytes());
+            outbuf[idx + 6] = (current_profile == MMC_PROFILE_DVD_ROM) as u8;
+            outbuf[idx + 8..idx + 10].copy_from_slice(&MMC_PROFILE_CD_ROM.to_be_bytes());
+            outbuf[idx + 10] = (current_profile == MMC_PROFILE_CD_ROM) as u8;
+            idx += 12;
+        }
+        // Feature 0x0001: core (version 2, persistent, current).
+        if include_feature(0x0001, true) {
+            outbuf[idx..idx + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+            outbuf[idx + 2] = 0x0b; // version 2, persistent, current
+            outbuf[idx + 3] = 8;
+            outbuf[idx + 4..idx + 8].copy_from_slice(&1u32.to_be_bytes()); // SCSI interface
+            outbuf[idx + 8] = 1; // DBE = 1, mandatory
+            idx += 12;
+        }
+        // Feature 0x0003: removable medium (version 2, persistent, current).
+        if include_feature(0x0003, true) {
+            outbuf[idx..idx + 2].copy_from_slice(&0x0003u16.to_be_bytes());
+            outbuf[idx + 2] = 0x0b;
+            outbuf[idx + 3] = 4;
+            outbuf[idx + 4] = 0x39; // tray, load/eject, lockable
+            idx += 8;
+        }
+
+        outbuf[0..4].copy_from_slice(&((idx - 4) as u32).to_be_bytes());
         writer
-            .write_all(&outbuf[..cmp::min(alloc_len, outbuf.len())])
+            .write_all(&outbuf[..cmp::min(self.alloc_len(), idx)])
             .map_err(ExecuteError::Write)
     }
 }
@@ -1613,7 +1660,7 @@ impl ModeSense10 {
         };
         outbuf[0..2].copy_from_slice(&((idx as u16) - 2).to_be_bytes());
         writer
-            .write_all(&outbuf[..cmp::min(alloc_len, outbuf.len())])
+            .write_all(&outbuf[..cmp::min(alloc_len, idx as usize)])
             .map_err(ExecuteError::Write)
     }
 }
@@ -1761,5 +1808,320 @@ mod tests {
             _ => panic!("unexpected command type: {:?}", command),
         };
         assert_eq!(report_supported_tmfs.alloc_len(), 0xabcdef12);
+    }
+
+    #[test]
+    fn parse_read12() {
+        let cdb = [
+            0xa8, 0x00, 0x00, 0x01, 0x02, 0x03, 0x00, 0x00, 0x04, 0x05, 0x00, 0x00,
+        ];
+        let command = Command::new(&cdb).unwrap();
+        let read12 = match command {
+            Command::Read12(r) => r,
+            _ => panic!("unexpected command type: {:?}", command),
+        };
+        assert_eq!(read12.lba(), 0x00010203);
+        assert_eq!(read12.xfer_len(), 0x00000405);
+    }
+
+    #[test]
+    fn parse_read_toc() {
+        let cdb = [0x43, 0x02, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x14, 0x00];
+        let command = Command::new(&cdb).unwrap();
+        let read_toc = match command {
+            Command::ReadToc(r) => r,
+            _ => panic!("unexpected command type: {:?}", command),
+        };
+        assert!(read_toc.msf());
+        assert_eq!(read_toc.format(), 1);
+        assert_eq!(read_toc.start_track, 1);
+        assert_eq!(read_toc.alloc_len(), 0x14);
+    }
+
+    #[test]
+    fn parse_get_configuration() {
+        let cdb = [0x46, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00];
+        let command = Command::new(&cdb).unwrap();
+        let get_cfg = match command {
+            Command::GetConfiguration(g) => g,
+            _ => panic!("unexpected command type: {:?}", command),
+        };
+        assert_eq!(get_cfg.rt(), 2);
+        assert_eq!(get_cfg.starting_feature(), 0x0003);
+        assert_eq!(get_cfg.alloc_len(), 0x28);
+    }
+
+    #[test]
+    fn parse_mode_sense_10() {
+        let cdb = [0x5a, 0x08, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+        let command = Command::new(&cdb).unwrap();
+        let mode_sense_10 = match command {
+            Command::ModeSense10(m) => m,
+            _ => panic!("unexpected command type: {:?}", command),
+        };
+        assert!(mode_sense_10.disable_block_desc());
+        assert_eq!(u16::from_be_bytes(mode_sense_10.alloc_len_bytes), 0x0100);
+    }
+
+    #[test]
+    fn parse_start_stop_and_prevent_allow() {
+        let ssu = Command::new(&[0x1b, 0x00, 0x00, 0x00, 0x01, 0x00]).unwrap();
+        assert!(matches!(ssu, Command::StartStopUnit(_)));
+        let pamr = Command::new(&[0x1e, 0x00, 0x00, 0x00, 0x01, 0x00]).unwrap();
+        assert!(matches!(pamr, Command::PreventAllowMediumRemoval(_)));
+    }
+
+    fn make_test_unit(
+        device_type: ScsiDeviceType,
+        max_lba: u64,
+        block_size: u32,
+        read_only: bool,
+    ) -> AsyncLogicalUnit {
+        let ex = cros_async::Executor::new().expect("creating an executor failed");
+        let f = tempfile::tempfile().expect("creating tempfile failed");
+        let disk_image = Box::new(disk::SingleFileDisk::new(f, &ex).expect("creating disk failed"));
+        AsyncLogicalUnit {
+            max_lba,
+            block_size,
+            read_only,
+            device_type,
+            disk_image,
+        }
+    }
+
+    fn run_writer_command<F>(buf_len: u32, f: F) -> Result<Vec<u8>, ExecuteError>
+    where
+        F: FnOnce(&mut Writer) -> Result<(), ExecuteError>,
+    {
+        use std::rc::Rc;
+
+        use vm_memory::GuestAddress;
+        use vm_memory::GuestMemory;
+
+        use crate::virtio::create_descriptor_chain;
+        use crate::virtio::DescriptorType;
+
+        let mem = Rc::new(
+            GuestMemory::new(&[(GuestAddress(0u64), 0x10000)])
+                .expect("creating guest memory failed"),
+        );
+        let mut chain = create_descriptor_chain(
+            &mem,
+            GuestAddress(0x100),
+            GuestAddress(0x1000),
+            vec![(DescriptorType::Writable, buf_len)],
+            0,
+        )
+        .expect("create_descriptor_chain failed");
+        f(&mut chain.writer)?;
+        let written = chain.writer.bytes_written();
+        let mut out = vec![0u8; written];
+        mem.get_slice_at_addr(GuestAddress(0x1000), written)
+            .expect("get_slice_at_addr failed")
+            .copy_to(&mut out);
+        Ok(out)
+    }
+
+    #[test]
+    fn read_toc_rejects_non_cdrom() {
+        let disk = make_test_unit(ScsiDeviceType::Disk, 1024, 512, true);
+        let cdb = [0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00];
+        let Command::ReadToc(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected ReadToc");
+        };
+        let err = run_writer_command(64, |w| cmd.emulate(w, &disk)).unwrap_err();
+        assert!(matches!(err, ExecuteError::InvalidField));
+    }
+
+    #[test]
+    fn read_toc_format0_lba_and_format1() {
+        let cdrom = make_test_unit(ScsiDeviceType::Cdrom, 0x12345, 2048, true);
+
+        // Format 0, LBA, starting from track 0 -> track 1 + lead-out (20 bytes total).
+        let cdb = [0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::ReadToc(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected ReadToc");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &cdrom)).unwrap();
+        assert_eq!(out.len(), 20);
+        assert_eq!(&out[0..4], &[0x00, 0x12, 0x01, 0x01]);
+        assert_eq!(&out[4..12], &[0x00, 0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            &out[12..20],
+            &[0x00, 0x14, 0xaa, 0x00, 0x00, 0x01, 0x23, 0x45]
+        );
+
+        // Format 0, start_track = 0xaa -> lead-out only (12 bytes).
+        let cdb = [0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x40, 0x00];
+        let Command::ReadToc(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected ReadToc");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &cdrom)).unwrap();
+        assert_eq!(out.len(), 12);
+        assert_eq!(&out[0..4], &[0x00, 0x0a, 0x01, 0x01]);
+        assert_eq!(out[6], 0xaa);
+
+        // Format 1 -> session info (12 bytes).
+        let cdb = [0x43, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::ReadToc(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected ReadToc");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &cdrom)).unwrap();
+        assert_eq!(out.len(), 12);
+        assert_eq!(&out[0..4], &[0x00, 0x0a, 0x01, 0x01]);
+    }
+
+    #[test]
+    fn read_toc_msf_clamps_large_iso() {
+        // Normal MSF conversion: LBA 0 -> 00:02:00 (150 frames).
+        let mut dst = [0u8; 4];
+        ReadToc::write_address(&mut dst, 0, true);
+        assert_eq!(dst, [0, 0, 2, 0]);
+
+        // Just below clamp: frames = 256*60*75 - 1 -> [0, 0xff, 0x3b, 0x4a].
+        ReadToc::write_address(&mut dst, 256 * 60 * 75 - 151, true);
+        assert_eq!(dst, [0, 0xff, 0x3b, 0x4a]);
+
+        // At and above clamp (e.g. ~5 GiB Win11 DVD ISO = 2_621_440 2 KiB sectors).
+        ReadToc::write_address(&mut dst, 256 * 60 * 75 - 150, true);
+        assert_eq!(dst, [0, 0xff, 0x3b, 0x4a]);
+
+        let dvd = make_test_unit(ScsiDeviceType::Cdrom, 2_621_440, 2048, true);
+        let cdb = [0x43, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00];
+        let Command::ReadToc(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected ReadToc");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &dvd)).unwrap();
+        assert_eq!(out.len(), 20);
+        // Track 1 at LBA 0 -> 00:02:00.
+        assert_eq!(&out[8..12], &[0x00, 0x00, 0x02, 0x00]);
+        // Lead-out clamped to 255:59:74.
+        assert_eq!(&out[16..20], &[0x00, 0xff, 0x3b, 0x4a]);
+    }
+
+    #[test]
+    fn get_configuration_honors_rt_and_starting_feature() {
+        let disk = make_test_unit(ScsiDeviceType::Disk, 1024, 512, true);
+        let cdb = [0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::GetConfiguration(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetConfiguration");
+        };
+        assert!(matches!(
+            run_writer_command(64, |w| cmd.emulate(w, &disk)),
+            Err(ExecuteError::InvalidField)
+        ));
+
+        // DVD-sized image (> 405_000 * 2048 bytes).
+        let dvd = make_test_unit(ScsiDeviceType::Cdrom, 500_000, 2048, true);
+
+        // RT = 3 is reserved.
+        let cdb = [0x46, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::GetConfiguration(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetConfiguration");
+        };
+        assert!(matches!(
+            run_writer_command(64, |w| cmd.emulate(w, &dvd)),
+            Err(ExecuteError::InvalidField)
+        ));
+
+        // RT = 0, starting_feature = 0x0000 -> all 3 features (40 bytes, data length 36).
+        let cdb = [0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::GetConfiguration(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetConfiguration");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &dvd)).unwrap();
+        assert_eq!(out.len(), 40);
+        assert_eq!(&out[0..4], &36u32.to_be_bytes());
+        assert_eq!(&out[6..8], &0x0010u16.to_be_bytes()); // DVD-ROM
+
+        // RT = 0, starting_feature = 0x0001 -> features 0x0001 and 0x0003 (28 bytes, data len 24).
+        let cdb = [0x46, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::GetConfiguration(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetConfiguration");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &dvd)).unwrap();
+        assert_eq!(out.len(), 28);
+        assert_eq!(&out[0..4], &24u32.to_be_bytes());
+        assert_eq!(&out[8..10], &0x0001u16.to_be_bytes());
+        assert_eq!(&out[20..22], &0x0003u16.to_be_bytes());
+
+        // RT = 1, starting_feature = 0x0003 -> feature 0x0003 only (16 bytes, data len 12).
+        let cdb = [0x46, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::GetConfiguration(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetConfiguration");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &dvd)).unwrap();
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[0..4], &12u32.to_be_bytes());
+        assert_eq!(&out[8..10], &0x0003u16.to_be_bytes());
+
+        // RT = 2, starting_feature = 0x0001 -> single feature 0x0001 (20 bytes, data len 16).
+        let cdb = [0x46, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::GetConfiguration(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetConfiguration");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &dvd)).unwrap();
+        assert_eq!(out.len(), 20);
+        assert_eq!(&out[0..4], &16u32.to_be_bytes());
+        assert_eq!(&out[8..10], &0x0001u16.to_be_bytes());
+
+        // RT = 2, unsupported feature 0x0002 -> header only (8 bytes, data len 4).
+        let cd = make_test_unit(ScsiDeviceType::Cdrom, 1000, 2048, true);
+        let cdb = [0x46, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00];
+        let Command::GetConfiguration(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetConfiguration");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &cd)).unwrap();
+        assert_eq!(out.len(), 8);
+        assert_eq!(&out[0..4], &4u32.to_be_bytes());
+        assert_eq!(&out[6..8], &0x0008u16.to_be_bytes()); // CD-ROM
+    }
+
+    #[test]
+    fn get_event_status_notification_emulate() {
+        let cdrom = make_test_unit(ScsiDeviceType::Cdrom, 1000, 2048, true);
+
+        // Non-polled request is rejected.
+        let cdb = [0x4a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let Command::GetEventStatusNotification(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetEventStatusNotification");
+        };
+        assert!(matches!(
+            run_writer_command(64, |w| cmd.emulate(w, &cdrom)),
+            Err(ExecuteError::InvalidField)
+        ));
+
+        // Polled media event notification -> media present (8 bytes).
+        let cdb = [0x4a, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let Command::GetEventStatusNotification(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected GetEventStatusNotification");
+        };
+        let out = run_writer_command(64, |w| cmd.emulate(w, &cdrom)).unwrap();
+        assert_eq!(out, vec![0x00, 0x04, 0x04, 0x10, 0x00, 0x02, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn mode_sense_10_writes_actual_length() {
+        let cdrom = make_test_unit(ScsiDeviceType::Cdrom, 1000, 2048, true);
+
+        // Page 0x3f (all pages), DBD = 1, alloc_len = 256.
+        // Header (8) + page 0x01 (12) + page 0x08 (20) = 40 bytes.
+        let cdb = [0x5a, 0x08, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+        let Command::ModeSense10(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected ModeSense10");
+        };
+        let out = run_writer_command(512, |w| cmd.emulate(w, &cdrom)).unwrap();
+        assert_eq!(out.len(), 40);
+        assert_eq!(&out[0..2], &38u16.to_be_bytes());
+        assert_eq!(out[3], 0x80); // read-only
+
+        // Smaller alloc_len truncates output to alloc_len.
+        let cdb = [0x5a, 0x08, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let Command::ModeSense10(cmd) = Command::new(&cdb).unwrap() else {
+            panic!("expected ModeSense10");
+        };
+        let out = run_writer_command(512, |w| cmd.emulate(w, &cdrom)).unwrap();
+        assert_eq!(out.len(), 8);
+        assert_eq!(&out[0..2], &38u16.to_be_bytes());
     }
 }
