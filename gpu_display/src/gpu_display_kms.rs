@@ -448,9 +448,11 @@ impl Device {
             }
             let props = properties(&file, id, CONNECTOR)?;
             let crtc = props.get("CRTC_ID").map(|p| p.1 as u32).unwrap_or(0);
+            let autorefresh = props.get("autorefresh").map(|p| p.1);
+            base::info!("kms: DSI connector {} crtc={} autorefresh={:?}", id, crtc, autorefresh);
             if crtc != 0 {
                 ensure!(
-                    props.get("autorefresh").map(|p| p.1) == Some(0),
+                    autorefresh.unwrap_or(0) == 0,
                     "KMS requires command mode with autorefresh disabled"
                 );
                 active.push(crtc);
@@ -468,8 +470,10 @@ impl Device {
             ..Default::default()
         };
         ioctl(&file, 0xa1, &mut info)?;
+        let mode_name = text(&info.mode.name);
+        base::info!("kms: CRTC {} valid={} mode='{}'", crtc, info.valid, mode_name);
         ensure!(
-            info.valid != 0 && text(&info.mode.name).ends_with("cmd"),
+            info.valid != 0 && mode_name.contains("cmd"),
             "KMS supports only SDE command-mode panels"
         );
         let width = info.mode.hdisplay as u32;

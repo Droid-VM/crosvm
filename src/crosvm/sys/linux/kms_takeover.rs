@@ -568,7 +568,8 @@ pub(crate) fn sentinel_main() -> Result<()> {
     );
     // pidfd avoids dependence on pipe EOF: forked VMM children might retain a pipe writer.
     // SAFETY: pidfd_open takes a PID and flags, and returns a new owned fd on success.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, s.parent, 0) } as i32;
+    const SYS_PIDFD_OPEN: libc::c_long = 434; // __NR_pidfd_open (asm-generic / aarch64)
+    let fd = unsafe { libc::syscall(SYS_PIDFD_OPEN, s.parent, 0) } as i32;
     ensure!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
     // SAFETY: fd is newly returned by pidfd_open and owned by this process.
     let parent = unsafe { File::from_raw_fd(fd) };
