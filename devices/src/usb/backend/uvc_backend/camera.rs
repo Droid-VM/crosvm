@@ -10,9 +10,7 @@
 //!
 //! The NDK camera stack (`libcamera2ndk`, `libmediandk`, `libandroid`) is
 //! loaded with `dlopen` instead of being linked, so that the crosvm build does
-//! not need those modules in its `shared_libs` list. Everything here is a
-//! best-effort probe for now: it reports how far it gets and writes the result
-//! to `/data/local/tmp/camprobe.log`.
+//! not need those modules in its `shared_libs` list.
 
 #![allow(non_camel_case_types)]
 
@@ -327,236 +325,9 @@ bind!(camera_lib, capture_request_set_entry_i32, "ACaptureRequest_setEntry_i32",
     }
 }
 
-/// Copies the planes of `image` to `/data/local/tmp/camprobe_frame.bin` and adds
-/// the plane geometry to the report.
-fn dump_image(api: &CameraApi, image: *mut AImage, report: &mut String) {
-    // SAFETY: `image` is a live image that we own.
-    unsafe {
-        let mut planes: c_int = 0;
-        let status = (api.image_get_number_of_planes)(image, &mut planes);
-        report.push_str(&format!("planes: status={status} n={planes}\n"));
-        let mut raw: Vec<u8> = Vec::new();
-        for plane in 0..planes.max(0) {
-            let mut data: *mut u8 = std::ptr::null_mut();
-            let mut len: c_int = 0;
-            let status = (api.image_get_plane_data)(image, plane, &mut data, &mut len);
-            let mut row_stride: c_int = 0;
-            let mut pixel_stride: c_int = 0;
-            (api.image_get_plane_row_stride)(image, plane, &mut row_stride);
-            (api.image_get_plane_pixel_stride)(image, plane, &mut pixel_stride);
-            report.push_str(&format!(
-                "plane{plane}: status={status} len={len} row_stride={row_stride} \
-                 pixel_stride={pixel_stride}\n"
-            ));
-            if status == 0 && !data.is_null() && len > 0 {
-                raw.extend_from_slice(std::slice::from_raw_parts(data, len as usize));
-            }
-        }
-        if raw.is_empty() {
-            report.push_str("frame: empty\n");
-        } else {
-            match std::fs::write("/data/local/tmp/camprobe_frame.bin", &raw) {
-                Ok(()) => report.push_str(&format!("frame: {} bytes dumped\n", raw.len())),
-                Err(e) => report.push_str(&format!("frame: write failed: {e}\n")),
-            }
-        }
-    }
-}
-
-/// Runs the camera probe and returns a human readable report.
-#[allow(dead_code)]
-fn run_probe() -> String {
-    let mut report = String::new();
-    let api = match CameraApi::load() {
-        Ok(api) => api,
-        Err(e) => {
-            report.push_str(&format!("load: {e}\n"));
-            return report;
-        }
-    };
-    report.push_str("load: ok\n");
-
-    // SAFETY: all pointers below come from the NDK API and are used with the
-    // matching functions.
-    unsafe {
-        let manager = (api.manager_create)();
-        if manager.is_null() {
-            report.push_str("manager: null\n");
-            return report;
-        }
-        report.push_str("manager: ok\n");
-
-        let mut id_list: *mut ACameraIdList = std::ptr::null_mut();
-        let status = (api.get_camera_id_list)(manager, &mut id_list);
-        if status != 0 || id_list.is_null() {
-            report.push_str(&format!("getCameraIdList: status={status}\n"));
-            (api.manager_delete)(manager);
-            return report;
-        }
-        let num = (*id_list).num_cameras;
-        let mut ids: Vec<String> = Vec::new();
-        for i in 0..num.max(0) as usize {
-            let ptr = *(*id_list).camera_ids.add(i);
-            if ptr.is_null() {
-                continue;
-            }
-            let id = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
-            ids.push(id);
-        }
-        report.push_str(&format!("cameras: {num} {ids:?}\n"));
-        (api.delete_camera_id_list)(id_list);
-
-        if ids.is_empty() {
-            (api.manager_delete)(manager);
-            return report;
-        }
-
-        let first = CString::new(ids[0].clone()).unwrap();
-        let callbacks = DeviceStateCallbacks {
-            context: std::ptr::null_mut(),
-            on_disconnected: None,
-            on_error: None,
-        };
-        let mut device: *mut ACameraDevice = std::ptr::null_mut();
-        let status = (api.open_camera)(manager, first.as_ptr(), &callbacks, &mut device);
-        report.push_str(&format!("openCamera({}): status={status}\n", ids[0]));
-        if status != 0 || device.is_null() {
-            (api.manager_delete)(manager);
-            return report;
-        }
-
-        // Build an AImageReader that the camera can write into.
-        let mut reader: *mut AImageReader = std::ptr::null_mut();
-        let status = (api.image_reader_new)(640, 480, IMAGE_FORMAT_YUV_420_888, 8, &mut reader);
-        report.push_str(&format!("AImageReader_new: status={status}\n"));
-        if status != 0 || reader.is_null() {
-            (api.device_close)(device);
-            (api.manager_delete)(manager);
-            return report;
-        }
-
-        let mut window: *mut ANativeWindow = std::ptr::null_mut();
-        let status = (api.image_reader_get_window)(reader, &mut window);
-        report.push_str(&format!("AImageReader_getWindow: status={status}\n"));
-        if status != 0 || window.is_null() {
-            (api.device_close)(device);
-            (api.manager_delete)(manager);
-            return report;
-        }
-
-        let listener = ImageReaderListener {
-            context: std::ptr::null_mut(),
-            on_image_available: None,
-        };
-        let status = (api.image_reader_set_listener)(reader, &listener);
-        report.push_str(&format!("setImageListener: status={status}\n"));
-
-        // Register the reader's window as the capture output.
-        let mut container: *mut ACaptureSessionOutputContainer = std::ptr::null_mut();
-        let status = (api.session_output_container_create)(&mut container);
-        report.push_str(&format!("OutputContainer_create: status={status}\n"));
-
-        let mut session_output: *mut ACaptureSessionOutput = std::ptr::null_mut();
-        let status = (api.session_output_create)(window, &mut session_output);
-        report.push_str(&format!("SessionOutput_create: status={status}\n"));
-        if status == 0 && !container.is_null() {
-            let status = (api.session_output_container_add)(container, session_output);
-            report.push_str(&format!("OutputContainer_add: status={status}\n"));
-        }
-
-        let session_callbacks = SessionStateCallbacks {
-            context: std::ptr::null_mut(),
-            on_ready: None,
-            on_active: None,
-            on_closed: None,
-        };
-        let mut session: *mut ACameraCaptureSession = std::ptr::null_mut();
-        let status = (api.create_capture_session)(device, container, &session_callbacks, &mut session);
-        report.push_str(&format!("createCaptureSession: status={status}\n"));
-
-        if status == 0 && !session.is_null() {
-            let mut target: *mut ACameraOutputTarget = std::ptr::null_mut();
-            let status = (api.output_target_create)(window, &mut target);
-            report.push_str(&format!("OutputTarget_create: status={status}\n"));
-
-            let mut request: *mut ACaptureRequest = std::ptr::null_mut();
-            let status = (api.device_create_capture_request)(device, TEMPLATE_PREVIEW, &mut request);
-            report.push_str(&format!("CaptureRequest_create: status={status}\n"));
-
-            if status == 0 && !request.is_null() {
-                let status = (api.capture_request_add_target)(request, target);
-                report.push_str(&format!("CaptureRequest_addTarget: status={status}\n"));
-                let auto: u8 = 1;
-                let status =
-                    (api.capture_request_set_entry_u8)(request, ACAMERA_CONTROL_AE_MODE, 1, &auto);
-                report.push_str(&format!("set AE_MODE: status={status}\n"));
-
-                let capture_callbacks = SessionCaptureCallbacks {
-                    context: std::ptr::null_mut(),
-                    on_started: None,
-                    on_progress: None,
-                    on_sequence_completed: None,
-                    on_buffer_lost: None,
-                };
-                let mut sequence_id: c_int = 0;
-                let status = (api.set_repeating_request)(
-                    session,
-                    &capture_callbacks,
-                    1,
-                    &mut request,
-                    &mut sequence_id,
-                );
-                report.push_str(&format!(
-                    "setRepeatingRequest: status={status} seq={sequence_id}\n"
-                ));
-
-                // Give the pipeline a moment, then try to grab one frame.
-                let mut image: *mut AImage = std::ptr::null_mut();
-                let mut attempts = 0;
-                let mut last_status = -1;
-                while attempts < 40 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    attempts += 1;
-                    last_status = (api.image_reader_acquire_latest)(reader, &mut image);
-                    if last_status == 0 && !image.is_null() {
-                        break;
-                    }
-                }
-                report.push_str(&format!(
-                    "acquireLatestImage: last_status={last_status} attempts={attempts}\n"
-                ));
-                if !image.is_null() {
-                    let mut width: c_int = 0;
-                    let mut height: c_int = 0;
-                    (api.image_get_width)(image, &mut width);
-                    (api.image_get_height)(image, &mut height);
-                    report.push_str(&format!("image: {width}x{height}\n"));
-                    dump_image(&api, image, &mut report);
-                    (api.image_delete)(image);
-                }
-            }
-        }
-
-        (api.device_close)(device);
-        (api.manager_delete)(manager);
-    }
-
-    report
-}
-
-/// Reads a tuning knob from the environment, then from a one-line file.
-///
-/// The file fallback exists so the camera can be switched (front/back) or the
-/// frame-rate cap changed on a running device without rebuilding the APK: the
-/// app's crosvm process reads `/data/local/tmp/droidvm-uvc-*` at stream start.
-fn setting(env_name: &str, path: &str) -> Option<String> {
-    if let Ok(value) = std::env::var(env_name) {
-        let value = value.trim().to_string();
-        if !value.is_empty() {
-            return Some(value);
-        }
-    }
-    std::fs::read_to_string(path)
+/// Reads a tuning knob from the environment.
+fn setting(env_name: &str) -> Option<String> {
+    std::env::var(env_name)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -650,15 +421,7 @@ fn streaming_wanted(camera_slot: usize) -> bool {
 }
 
 fn append_log(line: &str) {
-    use std::io::Write;
     info!("uvc: {line}");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/data/local/tmp/camprobe.log")
-    {
-        let _ = writeln!(file, "{line}");
-    }
 }
 
 /// Copies one `AImage` plane into a tightly packed buffer.
@@ -1123,7 +886,7 @@ unsafe fn stream_once(
     // Ask for the fastest supported frame rate; the HAL clamps to what the
     // sensor and the JPEG pipeline can actually do. Without this the preview
     // template defaults to 15 fps on several vivo devices.
-    let fps_hi: i32 = setting("DROIDVM_UVC_FPS", "/data/local/tmp/droidvm-uvc-fps")
+    let fps_hi: i32 = setting("DROIDVM_UVC_FPS")
         .and_then(|v| v.trim().parse::<i32>().ok())
         .filter(|v| *v >= 15 && *v <= 120)
         .unwrap_or(60);
@@ -1241,14 +1004,6 @@ unsafe fn stream_once(
             frames += 1;
             let size = jpeg.len();
             last_frame = std::time::Instant::now();
-            if frames == 1 {
-                if let Err(e) = std::fs::write(
-                    format!("/data/local/tmp/frame1-{camera_slot}.jpg"),
-                    &jpeg,
-                ) {
-                    append_log(&format!("capture: cannot dump frame: {e}"));
-                }
-            }
             store_frame(camera_slot, jpeg);
             stats_frames += 1;
             stats_bytes += size as u64;
@@ -1283,17 +1038,11 @@ unsafe fn stream_once(
 }
 
 /// Spawns the background thread that streams frames into [`LATEST_FRAME`] while
-/// the guest is streaming. Progress goes to `/data/local/tmp/camprobe.log`.
+/// the guest is streaming.
 pub fn spawn_camera(camera_slot: usize, camera_id: String) {
     let _ = std::thread::Builder::new()
         .name(format!("uvc-camera-{camera_slot}"))
         .spawn(move || {
-            if camera_slot == 0 {
-                let _ = std::fs::write(
-                    "/data/local/tmp/camprobe.log",
-                    "capture: on-demand camera thread started\n",
-                );
-            }
             start_capture(camera_slot, camera_id);
         });
 }

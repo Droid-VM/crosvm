@@ -214,15 +214,7 @@ fn api() -> Option<&'static Api> {
 }
 
 fn log(line: &str) {
-    use std::io::Write;
     info!("uvc: {line}");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/data/local/tmp/camprobe.log")
-    {
-        let _ = writeln!(file, "{line}");
-    }
 }
 
 /// Hardware JPEG encoder fed by the camera.

@@ -347,37 +347,17 @@ impl ProviderInner {
 }
 
 /// Cameras requested on the command line, one per `--uvc-camera`. Written once
-/// before the VM starts, and the authority when present: it is per VM, which the
-/// file below is not.
+/// before the VM starts. Empty unless `--uvc-camera` is explicitly supplied.
 static UVC_CAMERAS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
-/// Records the cameras the VM asked for. An empty list leaves the default alone.
+/// Records the cameras the VM asked for.
 pub fn set_uvc_cameras(cameras: Vec<String>) {
     let _ = UVC_CAMERAS.set(cameras);
 }
 
-/// Host camera indexes to expose, one per `--uvc-camera` of this VM, else one per
-/// line of `/data/local/tmp/droidvm-uvc-cameras`. Without either the VM gets the
-/// back camera only, which is what every VM had before two cameras existed.
+/// Host camera indexes to expose, strictly opt-in via `--uvc-camera`.
 fn uvc_camera_index_list() -> Vec<String> {
-    if let Some(list) = UVC_CAMERAS.get() {
-        if !list.is_empty() {
-            return list.clone();
-        }
-    }
-    const PATH: &str = "/data/local/tmp/droidvm-uvc-cameras";
-    let raw = std::fs::read_to_string(PATH).unwrap_or_default();
-    let list: Vec<String> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect();
-    if list.is_empty() {
-        vec!["0".to_string()]
-    } else {
-        list
-    }
+    UVC_CAMERAS.get().cloned().unwrap_or_default()
 }
 
 impl EventHandler for ProviderInner {
