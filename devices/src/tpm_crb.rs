@@ -165,13 +165,26 @@ mod tpms_backend {
             Ok(b) if !b.is_empty() => b,
             _ => return TPM_RETRY,
         };
+        const MAX_NVRAM_STATE_BYTES: usize = 16 * 1024 * 1024;
+        let len_u32 = match u32::try_from(bytes.len()) {
+            Ok(n) if bytes.len() <= MAX_NVRAM_STATE_BYTES => n,
+            _ => {
+                error!(
+                    "tpm_crb: rejecting oversized '{}' state ({} bytes) at {}",
+                    name_str,
+                    bytes.len(),
+                    path.display()
+                );
+                return TPM_RETRY;
+            }
+        };
         let buf = libc::malloc(bytes.len()) as *mut u8;
         if buf.is_null() {
             return TPM_RETRY;
         }
         ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
         *data = buf;
-        *length = bytes.len() as u32;
+        *length = len_u32;
         info!("tpm_crb: loaded {} bytes of '{}' state from {}", bytes.len(), name_str, path.display());
         TPM_SUCCESS
     }
@@ -211,6 +224,9 @@ mod tpms_backend {
         name: *const c_char,
         _must_exist: u8,
     ) -> u32 {
+        if name.is_null() {
+            return TPM_RETRY;
+        }
         if let Ok(name_str) = CStr::from_ptr(name).to_str() {
             if let Some(path) = state_file_for(name_str) {
                 let _ = std::fs::remove_file(path);
@@ -331,7 +347,16 @@ mod tpms_backend {
                 error!("tpm_crb: TPMLIB_Process failed rc=0x{:x} len={}", rc, resp_len);
                 return None;
             }
-            let copy_len = (resp_len as usize).min(out.len());
+            if resp_len > self.resp_buf_size || (resp_len as usize) > out.len() {
+                error!(
+                    "tpm_crb: rejecting response len={} (alloc_size={}, out_cap={})",
+                    resp_len,
+                    self.resp_buf_size,
+                    out.len()
+                );
+                return None;
+            }
+            let copy_len = resp_len as usize;
             unsafe {
                 ptr::copy_nonoverlapping(self.resp_buf, out.as_mut_ptr(), copy_len);
             }
@@ -367,7 +392,12 @@ mod tpms_backend {
     pub struct Backend;
 
     impl Backend {
-        pub fn new(_state_path: PathBuf) -> Self {
+        pub fn new(state_path: PathBuf) -> Self {
+            warn!(
+                "tpm_crb: --tpm2-state-path ({}) requested, but crosvm was built without feature \
+                 'tpm2_crb'; using stub backend returning TPM_RC_FAILURE",
+                state_path.display()
+            );
             Backend
         }
 

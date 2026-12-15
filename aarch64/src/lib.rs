@@ -234,7 +234,9 @@ const AARCH64_PMRESET_SIZE: u64 = 0x1000;
 const AARCH64_MBI_FRAME_ADDR: u64 = 0x7000;
 const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
 // TCG PC Client TPM 2.0 CRB MMIO region (4 KiB page; Control Area at +0x40, data buffer +0x80..).
-pub(crate) const AARCH64_TPM_CRB_ADDR: u64 = 0x8000;
+// Placed at 0x9000 so 0x8000 stays reserved for Goldfish Battery (wip/virtio-mmio / #25);
+// edk2-gunyah#13 reads the doorbell base dynamically from FDT `tcg,tpm-crb` `reg`.
+pub(crate) const AARCH64_TPM_CRB_ADDR: u64 = 0x9000;
 pub(crate) const AARCH64_TPM_CRB_SIZE: u64 = 0x1000;
 
 // Ensure `ShimHandoff` at offset 0 of the shared handoff region can never overlap the Start Method 8
