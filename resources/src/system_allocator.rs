@@ -116,6 +116,7 @@ pub struct SystemAllocator {
     reserved_region: Option<AddressRange>,
     /// Optional fixed GPA range reserved for a PCI BAR4 boot framebuffer (Gunyah without simplefb).
     pci_boot_framebuffer: Option<(u64, u64)>,
+    pci_boot_framebuffer_claimed: bool,
 
     // Each bus number has a AddressAllocator
     pci_allocator: BTreeMap<u8, AddressAllocator>,
@@ -212,6 +213,7 @@ impl SystemAllocator {
 
             reserved_region,
             pci_boot_framebuffer: None,
+            pci_boot_framebuffer_claimed: false,
 
             irq_allocator: AddressAllocator::new(
                 AddressRange {
@@ -241,11 +243,23 @@ impl SystemAllocator {
     /// all other 64-bit device BARs out of the dedicated `PMemAbove4G` window.
     pub fn set_pci_boot_framebuffer(&mut self, addr: u64, size: u64) {
         self.pci_boot_framebuffer = Some((addr, size));
+        self.pci_boot_framebuffer_claimed = false;
     }
 
-    /// Returns the fixed `(gpa, size)` of the PCI BAR4 boot framebuffer, if allocated.
-    pub fn pci_boot_framebuffer(&self) -> Option<(u64, u64)> {
-        self.pci_boot_framebuffer
+    /// Returns whether a Gunyah-shared PCI BAR4 boot framebuffer window is active (so non-GPU
+    /// 64-bit BARs downgrade out of `PMemAbove4G` even after `virtio-gpu` has claimed BAR4).
+    pub fn has_pci_boot_framebuffer(&self) -> bool {
+        self.pci_boot_framebuffer.is_some()
+    }
+
+    /// Claims the fixed `(gpa, size)` of the PCI BAR4 boot framebuffer at most once.
+    pub fn claim_pci_boot_framebuffer(&mut self) -> Option<(u64, u64)> {
+        if self.pci_boot_framebuffer_claimed {
+            return None;
+        }
+        let fb = self.pci_boot_framebuffer?;
+        self.pci_boot_framebuffer_claimed = true;
+        Some(fb)
     }
 
     /// Reserves the next available system irq number.

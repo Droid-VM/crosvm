@@ -473,6 +473,7 @@ pub struct VmComponents {
         any(target_os = "android", target_os = "linux")
     ))]
     pub normalized_cpu_ipc_ratios: BTreeMap<usize, u32>,
+    pub pci_boot_framebuffer: bool,
     pub pci_config: PciConfig,
     pub pflash_block_size: u32,
     pub pflash_image: Option<File>,

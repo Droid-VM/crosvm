@@ -2225,6 +2225,16 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         #[cfg(target_arch = "x86_64")]
         force_s2idle: cfg.force_s2idle,
         pvm_fw: pvm_fw_image,
+        pci_boot_framebuffer: {
+            #[cfg(feature = "gpu")]
+            {
+                cfg.gpu_parameters.is_some() && !cfg.virtio_mmio_gpu
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                false
+            }
+        },
         pci_config: cfg.pci_config,
         dynamic_power_coefficient: cfg.dynamic_power_coefficient.clone(),
         boot_cpu: cfg.boot_cpu,

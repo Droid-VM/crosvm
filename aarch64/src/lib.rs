@@ -1156,11 +1156,14 @@ impl arch::LinuxArch for AArch64 {
                     .purpose(MemoryRegionPurpose::SharedFramebuffer)
                     .align(2 << 20),
             ));
-        } else if hypervisor.check_capability(HypervisorCap::StaticSwiotlbAllocationRequired) {
-            // Gunyah without simplefb: reserve a 64 MiB SHARE'd linear boot framebuffer aligned
-            // to 64 MiB for virtio-gpu PCI BAR4 (covers up to 4K 3840x2400x4 = 36.9 MiB).
-            // Exposing GOP FrameBufferBase inside virtio-gpu's BAR4 lets Windows dxgkrnl hand
-            // POST display ownership directly to the WDDM driver and tear down BasicDisplay.
+        } else if components.pci_boot_framebuffer
+            && hypervisor.check_capability(HypervisorCap::StaticSwiotlbAllocationRequired)
+        {
+            // Gunyah with a GPU and without simplefb: reserve a 64 MiB SHARE'd linear boot
+            // framebuffer aligned to 64 MiB for virtio-gpu PCI BAR4 (covers up to 4K 3840x2400x4
+            // = 36.9 MiB). Exposing GOP FrameBufferBase inside virtio-gpu's BAR4 lets Windows
+            // dxgkrnl hand POST display ownership directly to the WDDM driver and tear down
+            // BasicDisplay. Headless VMs (pci_boot_framebuffer == false) skip this allocation.
             const PCI_BOOT_FB_SIZE: u64 = 64 * 1024 * 1024;
             let fb_addr = top.next_multiple_of(PCI_BOOT_FB_SIZE);
             memory_regions.push((
