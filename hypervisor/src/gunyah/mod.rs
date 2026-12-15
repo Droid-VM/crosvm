@@ -428,7 +428,13 @@ impl GunyahVm {
         let vm_descriptor = unsafe { SafeDescriptor::from_raw_descriptor(ret) };
         // Slot counter for chunked LEND: starts after the last region index.
         let mut next_lend_slot = guest_mem.num_regions() as usize;
-        for region in guest_mem.regions() {
+        // Prepare small pre-boot regions (firmware, SharedFramebuffer, GPU pools) BEFORE
+        // SharedGuestRam so they always claim their ~24 MiB of 2 MiB reserve folios first
+        // and are never pushed into CMA when SharedGuestRam consumes the full pool.
+        let mut regions: Vec<_> = guest_mem.regions().collect();
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        regions.sort_by_key(|r| r.options.purpose == MemoryRegionPurpose::SharedGuestRam);
+        for region in regions {
             let lend = if cfg.protection_type.isolates_memory() {
                 match region.options.purpose {
                     MemoryRegionPurpose::Bios => true,
