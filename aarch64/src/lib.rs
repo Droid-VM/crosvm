@@ -1167,6 +1167,28 @@ impl arch::LinuxArch for AArch64 {
                     .purpose(MemoryRegionPurpose::SharedFramebuffer)
                     .align(2 << 20),
             ));
+        } else if components.pci_boot_framebuffer
+            && hypervisor.check_capability(HypervisorCap::StaticSwiotlbAllocationRequired)
+        {
+            // Gunyah with a GPU and without simplefb: reserve a 64 MiB SHARE'd linear boot
+            // framebuffer aligned to 64 MiB for virtio-gpu PCI BAR4 (covers up to 4K 3840x2400x4
+            // = 36.9 MiB). Exposing GOP FrameBufferBase inside virtio-gpu's BAR4 lets Windows
+            // dxgkrnl hand POST display ownership directly to the WDDM driver and tear down
+            // BasicDisplay. Headless VMs (pci_boot_framebuffer == false) skip this allocation.
+            const PCI_BOOT_FB_SIZE: u64 = 64 * 1024 * 1024;
+            let fb_addr = top.next_multiple_of(PCI_BOOT_FB_SIZE);
+            memory_regions.push((
+                GuestAddress(fb_addr),
+                PCI_BOOT_FB_SIZE,
+                MemoryRegionOptions::new()
+                    .purpose(MemoryRegionPurpose::PciBootFramebuffer)
+                    .align(2 << 20),
+            ));
+            base::info!(
+                "GH-BOOT-FB: PCI BAR4 linear framebuffer {:#x}..{:#x} (64 MiB)",
+                fb_addr,
+                fb_addr + PCI_BOOT_FB_SIZE,
+            );
         }
 
         Ok(memory_regions)
@@ -1492,6 +1514,14 @@ impl arch::LinuxArch for AArch64 {
             .into_iter()
             .map(|(dev, jail_orig)| (dev.into_pci_device().unwrap(), jail_orig))
             .collect();
+        let pci_boot_fb = mem
+            .regions()
+            .find(|r| r.options.purpose == MemoryRegionPurpose::PciBootFramebuffer)
+            .map(|r| (r.guest_addr.offset(), r.size as u64));
+        if let Some((fb_gpa, fb_size)) = pci_boot_fb {
+            system_allocator.set_pci_boot_framebuffer(fb_gpa, fb_size);
+        }
+
         let (pci, pci_irqs, mut pid_debug_label_map, _amls, _gpe_scope_amls) =
             arch::generate_pci_root(
                 pci_devices,
@@ -1828,8 +1858,17 @@ impl arch::LinuxArch for AArch64 {
         add_pci_ranges(
             system_allocator.mmio_allocator(MmioType::High),
             fdt::PciAddressSpace::Memory64,
-            true,
+            pci_boot_fb.is_none(),
         );
+        if let Some((fb_gpa, fb_size)) = pci_boot_fb {
+            pci_ranges.push(fdt::PciRange {
+                space: fdt::PciAddressSpace::Memory64,
+                bus_address: fb_gpa,
+                cpu_physical_address: fb_gpa,
+                size: fb_size,
+                prefetchable: true,
+            });
+        }
 
         let (bat_control, bat_mmio_base_and_irq) = match bat_type {
             Some(BatteryType::Goldfish) => {

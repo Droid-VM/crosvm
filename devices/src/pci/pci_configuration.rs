@@ -1014,6 +1014,11 @@ impl PciBarConfiguration {
         self
     }
 
+    pub fn set_prefetchable(mut self, prefetchable: PciBarPrefetchable) -> Self {
+        self.prefetchable = prefetchable;
+        self
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
