@@ -13,6 +13,12 @@ use crate::qcow::vec_cache::CacheMap;
 use crate::qcow::vec_cache::Cacheable;
 use crate::qcow::vec_cache::VecCache;
 
+// Upper bound on the memory used by the in-memory refblock cache (16 MiB -> 256 entries at
+// default 64 KiB clusters, or 8 entries at 2 MiB clusters).
+const REFBLOCK_CACHE_MAX_BYTES: u64 = 16 << 20;
+const REFBLOCK_CACHE_MIN_ENTRIES: usize = 8;
+const REFBLOCK_CACHE_MAX_ENTRIES: usize = 256;
+
 #[sorted]
 #[derive(Error, Debug)]
 pub enum Error {
@@ -66,10 +72,16 @@ impl RefCount {
         )?);
         let max_valid_cluster_index = (ref_table.len() as u64) * refcount_block_entries - 1;
         let max_valid_cluster_offset = max_valid_cluster_index * cluster_size;
+        let refblock_cache_max = (REFBLOCK_CACHE_MAX_BYTES / cluster_size)
+            .clamp(
+                REFBLOCK_CACHE_MIN_ENTRIES as u64,
+                REFBLOCK_CACHE_MAX_ENTRIES as u64,
+            )
+            as usize;
         Ok(RefCount {
             ref_table,
             refcount_table_offset,
-            refblock_cache: CacheMap::new(50),
+            refblock_cache: CacheMap::new(refblock_cache_max),
             refcount_block_entries,
             cluster_size,
             max_valid_cluster_offset,
@@ -140,9 +152,10 @@ impl RefCount {
     }
 
     /// Flush the dirty refcount blocks. This must be done before flushing the table that points to
-    /// the blocks.
-    pub fn flush_blocks(&mut self, raw_file: &mut QcowRawFile) -> io::Result<()> {
-        // Write out all dirty L2 tables.
+    /// the blocks. Returns true if any dirty refcount block was written.
+    pub fn flush_blocks(&mut self, raw_file: &mut QcowRawFile) -> io::Result<bool> {
+        let mut flushed = false;
+        // Write out all dirty refcount blocks.
         for (table_index, block) in self.refblock_cache.iter_mut().filter(|(_k, v)| v.dirty()) {
             let addr = self.ref_table[*table_index];
             if addr != 0 {
@@ -151,8 +164,9 @@ impl RefCount {
                 return Err(std::io::Error::from_raw_os_error(EINVAL));
             }
             block.mark_clean();
+            flushed = true;
         }
-        Ok(())
+        Ok(flushed)
     }
 
     /// Flush the refcount table that keeps the address of the refcounts blocks.
