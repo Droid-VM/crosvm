@@ -1656,6 +1656,40 @@ impl VirtioGpu {
         self.pending_flip_fence.take()
     }
 
+    /// Returns whether the display sink currently has an attached consumer (e.g. an Android
+    /// SurfaceView, VNC client, or WebRTC viewer) and its monotonic consumer generation.
+    pub fn display_consumer_state(&self) -> (bool, u64) {
+        let display = self.display.borrow();
+        (display.has_consumer(), display.consumer_generation())
+    }
+
+    /// Re-presents every active scanout's current resource onto a newly attached display consumer
+    /// (such as when DroidVM reopens its display Activity after backgrounding) so an idle guest
+    /// desktop appears immediately instead of waiting for the next guest `RESOURCE_FLUSH`.
+    pub fn re_present_scanouts(&mut self) {
+        let active_ids: Vec<u32> = self
+            .scanouts
+            .values()
+            .filter_map(|scanout| scanout.resource_id.map(|id| id.get()))
+            .collect();
+        for resource_id in active_ids {
+            if let Err(e) = self.flush_resource(resource_id) {
+                base::debug!(
+                    "re_present_scanouts: flush res {} skipped: {:?}",
+                    resource_id,
+                    e
+                );
+            }
+            // Host-initiated re-present has no waiting guest virtio fence; discard any parked
+            // completion fence so it is not erroneously attached to a future guest command.
+            let _ = self.pending_flip_fence.take();
+        }
+        if let Some(cursor_id) = self.cursor_scanout.resource_id {
+            let _ = self.flush_resource(cursor_id.get());
+            let _ = self.pending_flip_fence.take();
+        }
+    }
+
     /// Updates the cursor's memory to the given resource_id, and sets its position to the given
     /// coordinates.
     pub fn update_cursor(
