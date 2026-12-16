@@ -98,6 +98,8 @@ pub struct PackedQueue {
     avail_index: PackedQueueIndex,
     use_index: PackedQueueIndex,
     signalled_used_index: PackedQueueIndex,
+    // Number of used descriptor slots added since the last guest interrupt (avoids 2*size wrap aliasing).
+    used_since_signal: u32,
 
     // Device feature bits accepted by the driver
     features: u64,
@@ -171,6 +173,7 @@ impl PackedQueue {
             avail_index: PackedQueueIndex::default(),
             use_index: PackedQueueIndex::default(),
             signalled_used_index: PackedQueueIndex::default(),
+            used_since_signal: 0,
         })
     }
 
@@ -368,10 +371,11 @@ impl PackedQueue {
             .unwrap();
 
         self.use_index.add_index(desc_chain.count, self.size());
+        self.used_since_signal = self.used_since_signal.saturating_add(u32::from(desc_chain.count));
     }
 
     /// Returns if the queue should have an interrupt sent based on its state.
-    fn queue_wants_interrupt(&mut self) -> bool {
+    fn queue_wants_interrupt(&self) -> bool {
         let driver_event = self.get_driver_event();
         match driver_event.notification_type() {
             PackedNotificationType::Enable => true,
@@ -381,28 +385,36 @@ impl PackedQueue {
                     warn!("This is undefined behavior. We should actually send error in this case");
                     return true;
                 }
+                if self.used_since_signal == 0 {
+                    return false;
+                }
+                if self.used_since_signal >= u32::from(self.size) {
+                    return true;
+                }
 
-                // Reserved current use_index for next notify
+                // Get desc_event_off and desc_event_wrap from driver event suppress area.
+                // Map old, new, and event onto a linear timeline of length 2 * size where
+                // new lies in [size, 2 * size) so wrap-around across any ring size is exact.
                 let old = self.signalled_used_index;
-                self.signalled_used_index = self.use_index;
-
-                // Get desc_event_off and desc_event_wrap from driver event suppress area
                 let event_index: PackedQueueIndex = PackedQueueIndex::new_from_desc(desc);
-
-                let event_idx = event_index.index;
-                let old_idx = old.index;
-                let new_idx = self.use_index.index;
-
-                // In qemu's implementation, there's an additional calculation,
-                // need to verify its correctness.
-                // if event_index.wrap_counter != self.use_index.wrap_counter {
-                //     event_idx -= self.size() as u16;
-                // }
-
-                (new_idx - event_idx - Wrapping(1)) < (new_idx - old_idx)
+                let size = self.size as i32;
+                let new_lin = self.use_index.index.0 as i32 + size;
+                let old_lin = if old.wrap_counter == self.use_index.wrap_counter {
+                    old.index.0 as i32 + size
+                } else {
+                    old.index.0 as i32
+                };
+                if new_lin < old_lin {
+                    return true;
+                }
+                let event_lin = if event_index.wrap_counter == self.use_index.wrap_counter {
+                    event_index.index.0 as i32 + size
+                } else {
+                    event_index.index.0 as i32
+                };
+                old_lin <= event_lin && event_lin < new_lin
             }
-        };
-        true
+        }
     }
 
     /// inject interrupt into guest on this queue
@@ -410,6 +422,8 @@ impl PackedQueue {
     ///        false: interrupt isn't injected
     pub fn trigger_interrupt(&mut self) -> bool {
         if self.queue_wants_interrupt() {
+            self.signalled_used_index = self.use_index;
+            self.used_since_signal = 0;
             self.interrupt.signal_used_queue(self.vector);
             true
         } else {
