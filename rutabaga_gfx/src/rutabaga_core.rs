@@ -529,15 +529,15 @@ impl Rutabaga {
         // stream_renderer_context_destroy), which detaches the context's resources host-side so
         // the resource refcounts can reach zero when we unref below.
         self.contexts.clear();
-        // Release every resource THROUGH the component (e.g. stream_renderer_resource_unref).
-        // Merely dropping the RutabagaResource does NOT release the backend's colorbuffer -- the
-        // backend keeps it and aborts (createColorBufferWithResourceHandle) when the next guest
-        // re-creates the same resource id.
+        // Release every resource through the component that owns it: unref_resource routes each
+        // id via component_of() (a resource can live on a non-default component, e.g. a virgl
+        // framebuffer while the default component is gfxstream). Merely dropping the
+        // RutabagaResource does NOT release the backend's colorbuffer -- the backend keeps it and
+        // aborts (createColorBufferWithResourceHandle) when the next guest re-creates the same
+        // resource id.
         let resource_ids: Vec<u32> = self.resources.keys().copied().collect();
-        if let Some(component) = self.components.get_mut(&self.default_component) {
-            for resource_id in resource_ids {
-                component.unref_resource(resource_id);
-            }
+        for resource_id in resource_ids {
+            let _ = self.unref_resource(resource_id);
         }
         self.resources.clear();
         Ok(())
