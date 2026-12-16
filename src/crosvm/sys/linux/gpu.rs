@@ -308,8 +308,8 @@ pub fn create_gpu_device(
         base::info!("GPU-BOOT-POOL: config from VM layout gpa={:#x} size={:#x}", base, size);
     }
     base::info!(
-        "GPU-VRAM-BUDGET: {} MiB advertised to the guest KMD (--gpu vram-mb)",
-        gpu_params.vram_mb.unwrap_or(2048)
+        "GPU-VRAM-BUDGET: {} MiB advertised to the guest KMD (--gpu vram-mb / DROIDVM_VRAM_MB)",
+        virtio::Gpu::resolved_vram_mb(gpu_params.vram_mb)
     );
     #[cfg(any(feature = "vnc", feature = "android_display"))]
     if !transport_cap.allows_gpu_copy() {
