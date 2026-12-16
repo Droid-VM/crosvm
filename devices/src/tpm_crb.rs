@@ -96,6 +96,7 @@ mod tpms_backend {
     use std::ptr;
 
     const TPM_SUCCESS: u32 = 0;
+    const TPM_FAIL: u32 = 9;
     const TPM_RETRY: u32 = 0x800;
     const TPMLIB_TPM_VERSION_2: c_int = 1;
 
@@ -108,7 +109,7 @@ mod tpms_backend {
         tpm_nvram_storedata: Option<unsafe extern "C" fn(*const u8, u32, u32, *const c_char) -> u32>,
         tpm_nvram_deletename: Option<unsafe extern "C" fn(u32, *const c_char, u8) -> u32>,
         tpm_io_init: Option<unsafe extern "C" fn() -> u32>,
-        tpm_io_getlocality: Option<unsafe extern "C" fn(*mut u8, u32) -> u32>,
+        tpm_io_getlocality: Option<unsafe extern "C" fn(*mut u32, u32) -> u32>,
         tpm_io_getphysicalpresence: Option<unsafe extern "C" fn(*mut u8, u32) -> u32>,
     }
 
@@ -151,11 +152,11 @@ mod tpms_backend {
         name: *const c_char,
     ) -> u32 {
         if data.is_null() || length.is_null() || name.is_null() {
-            return TPM_RETRY;
+            return TPM_FAIL;
         }
         let name_str = match CStr::from_ptr(name).to_str() {
             Ok(s) => s,
-            Err(_) => return TPM_RETRY,
+            Err(_) => return TPM_FAIL,
         };
         let path = match state_file_for(name_str) {
             Some(p) => p,
@@ -163,7 +164,20 @@ mod tpms_backend {
         };
         let bytes = match std::fs::read(&path) {
             Ok(b) if !b.is_empty() => b,
-            _ => return TPM_RETRY,
+            Ok(_) => {
+                error!("tpm_crb: '{}' state file {} is empty", name_str, path.display());
+                return TPM_FAIL;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TPM_RETRY,
+            Err(e) => {
+                error!(
+                    "tpm_crb: failed to read '{}' state from {}: {}",
+                    name_str,
+                    path.display(),
+                    e
+                );
+                return TPM_FAIL;
+            }
         };
         const MAX_NVRAM_STATE_BYTES: usize = 16 * 1024 * 1024;
         let len_u32 = match u32::try_from(bytes.len()) {
@@ -175,12 +189,13 @@ mod tpms_backend {
                     bytes.len(),
                     path.display()
                 );
-                return TPM_RETRY;
+                return TPM_FAIL;
             }
         };
         let buf = libc::malloc(bytes.len()) as *mut u8;
         if buf.is_null() {
-            return TPM_RETRY;
+            error!("tpm_crb: malloc failed loading '{}' ({} bytes)", name_str, bytes.len());
+            return TPM_FAIL;
         }
         ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
         *data = buf;
@@ -195,12 +210,13 @@ mod tpms_backend {
         _tpm_number: u32,
         name: *const c_char,
     ) -> u32 {
+        use std::io::Write;
         if data.is_null() || name.is_null() {
-            return TPM_SUCCESS;
+            return TPM_FAIL;
         }
         let name_str = match CStr::from_ptr(name).to_str() {
             Ok(s) => s,
-            Err(_) => return TPM_SUCCESS,
+            Err(_) => return TPM_FAIL,
         };
         let path = match state_file_for(name_str) {
             Some(p) => p,
@@ -213,8 +229,16 @@ mod tpms_backend {
             path.file_name().and_then(|s| s.to_str()).unwrap_or("tpm2")
         );
         tmp.set_file_name(tmp_name);
-        if let Err(e) = std::fs::write(&tmp, slice).and_then(|_| std::fs::rename(&tmp, &path)) {
-            warn!("tpm_crb: failed to persist '{}' to {}: {}", name_str, path.display(), e);
+        let persist_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(slice)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = persist_res {
+            error!("tpm_crb: failed to persist '{}' to {}: {}", name_str, path.display(), e);
+            return TPM_FAIL;
         }
         TPM_SUCCESS
     }
@@ -225,7 +249,7 @@ mod tpms_backend {
         _must_exist: u8,
     ) -> u32 {
         if name.is_null() {
-            return TPM_RETRY;
+            return TPM_FAIL;
         }
         if let Ok(name_str) = CStr::from_ptr(name).to_str() {
             if let Some(path) = state_file_for(name_str) {
@@ -239,7 +263,7 @@ mod tpms_backend {
         TPM_SUCCESS
     }
 
-    unsafe extern "C" fn cb_io_getlocality(locality: *mut u8, _tpm_number: u32) -> u32 {
+    unsafe extern "C" fn cb_io_getlocality(locality: *mut u32, _tpm_number: u32) -> u32 {
         if !locality.is_null() {
             *locality = 0;
         }
