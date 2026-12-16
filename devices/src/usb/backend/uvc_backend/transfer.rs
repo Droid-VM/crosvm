@@ -14,6 +14,7 @@ use crate::usb::backend::error::Result as BackendResult;
 use crate::usb::backend::transfer::BackendTransfer;
 use crate::usb::backend::transfer::BackendTransferType;
 use crate::usb::backend::transfer::GenericTransferHandle;
+use crate::utils::AsyncJobQueue;
 
 /// Implementation of a generic USB transfer for the UVC backend. The transfer
 /// never reaches usbdevfs, so it carries its own buffer, status and completion
@@ -84,6 +85,7 @@ impl BackendTransfer for UvcTransfer {
 /// Implementation of a cancel handler for `UvcTransfer`.
 pub struct UvcTransferHandle {
     pub weak_transfer: Weak<Mutex<Option<UvcTransfer>>>,
+    pub job_queue: Weak<AsyncJobQueue>,
 }
 
 impl GenericTransferHandle for UvcTransferHandle {
@@ -95,17 +97,25 @@ impl GenericTransferHandle for UvcTransferHandle {
             Some(rc_transfer) => rc_transfer,
         };
 
-        let mut lock = rc_transfer.lock();
-
-        let mut transfer = match lock.take() {
+        let mut transfer = match rc_transfer.lock().take() {
             Some(t) => t,
             None => {
-                error!("uvc: transfer has already been lost while being cancelled");
                 return Err(BackendError::TransferHandleAlreadyComplete);
             }
         };
         transfer.set_status(TransferStatus::Cancelled);
-        *lock = Some(transfer);
+        if let Some(job_queue) = self.job_queue.upgrade() {
+            let slot = Mutex::new(Some(transfer));
+            if let Err(e) = job_queue.queue_job(move || {
+                if let Some(t) = slot.lock().take() {
+                    t.complete_transfer();
+                }
+            }) {
+                error!("uvc: failed to queue cancelled transfer completion: {e:#}");
+            }
+        } else {
+            transfer.complete_transfer();
+        }
         Ok(())
     }
 }

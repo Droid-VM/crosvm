@@ -2662,7 +2662,7 @@ pub struct RunCommand {
     /// (EXPERIMENTAL/FOR DEBUGGING) Use VM firmware, but allow host access to guest memory
     pub unprotected_vm_with_firmware: Option<PathBuf>,
 
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(all(target_os = "android", feature = "usb"))]
     #[argh(option, arg_name = "ID")]
     #[serde(default)]
     #[merge(strategy = append)]
@@ -4237,7 +4237,7 @@ impl TryFrom<RunCommand> for super::config::Config {
 
         cfg.fdt_position = cmd.fdt_position;
 
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(all(target_os = "android", feature = "usb"))]
         {
             // Opt-in emulated USB (UVC) cameras requested via `--uvc-camera`.
             devices::usb::backend::device_provider::set_uvc_cameras(cmd.uvc_camera);

@@ -4,8 +4,7 @@
 
 pub mod camera;
 pub mod descriptors;
+#[cfg(target_os = "android")]
 pub mod jpeg;
-#[allow(dead_code)]
-pub mod mediacodec;
 pub mod transfer;
 pub mod uvc_device;

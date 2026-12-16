@@ -453,6 +453,9 @@ const AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE: i32 = -30001;
 /// (NV12, NV21 or I420) is not part of the format -- it is read back per frame from the plane
 /// strides, which is what [`Frame::layout`] does.
 pub const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
+/// `AIMAGE_FORMAT_JPEG`: hardware-encoded JPEG stream (single plane containing the JPEG
+/// bitstream).
+pub const AIMAGE_FORMAT_JPEG: i32 = 0x100;
 
 /// Metadata tag sections are the section index shifted into the high half of the tag, and each tag
 /// is an offset within its section. Spelled out rather than pasted as hex so each constant below
@@ -460,6 +463,7 @@ pub const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
 const SECTION_CONTROL: u32 = 1 << 16;
 const SECTION_FLASH: u32 = 4 << 16;
 const SECTION_FLASH_INFO: u32 = 5 << 16;
+const SECTION_JPEG: u32 = 7 << 16;
 const SECTION_LENS: u32 = 8 << 16;
 const SECTION_SCALER: u32 = 13 << 16;
 const SECTION_SENSOR: u32 = 14 << 16;
@@ -535,6 +539,10 @@ const TAG_CONTROL_ZOOM_RATIO: u32 = SECTION_CONTROL + 47;
 const TAG_FLASH_MODE: u32 = SECTION_FLASH + 2;
 // ACAMERA_FLASH_INFO_AVAILABLE = ACAMERA_FLASH_INFO_START (:2773), byte
 const TAG_FLASH_INFO_AVAILABLE: u32 = SECTION_FLASH_INFO;
+// ACAMERA_JPEG_QUALITY = ACAMERA_JPEG_START + 4, byte (1..=100)
+const TAG_JPEG_QUALITY: u32 = SECTION_JPEG + 4;
+// ACAMERA_JPEG_THUMBNAIL_SIZE = ACAMERA_JPEG_START + 6, int32[2]
+const TAG_JPEG_THUMBNAIL_SIZE: u32 = SECTION_JPEG + 6;
 // ACAMERA_LENS_FACING = ACAMERA_LENS_START + 5, byte
 const TAG_LENS_FACING: u32 = SECTION_LENS + 5;
 // ACAMERA_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM = ACAMERA_SCALER_START + 4, float
@@ -592,7 +600,7 @@ pub enum CameraError {
     Ndk(&'static str, i32, &'static str),
     #[error("camera id {0:?} not found")]
     NoSuchCamera(String),
-    #[error("camera {0:?} does not offer {1}x{2} in YUV_420_888")]
+    #[error("camera {0:?} does not offer {1}x{2} in requested format")]
     UnsupportedSize(String, i32, i32),
     #[error("camera id contained an interior NUL")]
     BadCameraId,
@@ -998,6 +1006,8 @@ pub struct CameraInfo {
     pub max_regions: (i32, i32, i32),
     /// Output sizes for `YUV_420_888`, largest first.
     pub yuv_sizes: Vec<(i32, i32)>,
+    /// Output sizes for `JPEG`, largest first.
+    pub jpeg_sizes: Vec<(i32, i32)>,
     /// `SCALER_AVAILABLE_MIN_FRAME_DURATIONS` for `YUV_420_888`, as `((width, height), ns)`: the
     /// shortest frame duration each size sustains, which caps the frame rate a V4L2
     /// `ENUM_FRAMEINTERVALS` may offer there. A size missing here made no promise.
@@ -1260,6 +1270,7 @@ impl Characteristics {
                 _ => (0, 0, 0),
             },
             yuv_sizes: self.output_sizes(AIMAGE_FORMAT_YUV_420_888),
+            jpeg_sizes: self.output_sizes(AIMAGE_FORMAT_JPEG),
             yuv_min_frame_durations: self.min_frame_durations(AIMAGE_FORMAT_YUV_420_888),
             fps_ranges: self.fps_ranges(),
             capabilities: self.u8s(TAG_REQUEST_AVAILABLE_CAPABILITIES),
@@ -1557,6 +1568,20 @@ impl RequestUpdate {
     /// `CONTROL_AWB_REGIONS`; an empty slice removes the entry.
     pub fn awb_regions(self, areas: &[Area]) -> Self {
         self.regions(TAG_CONTROL_AWB_REGIONS, areas)
+    }
+
+    /// `JPEG_QUALITY`, 1..=100.
+    pub fn jpeg_quality(mut self, quality: u8) -> Self {
+        self.entries
+            .push(Entry::U8(TAG_JPEG_QUALITY, vec![quality]));
+        self
+    }
+
+    /// `JPEG_THUMBNAIL_SIZE` as `(width, height)`. `(0, 0)` disables thumbnail generation.
+    pub fn jpeg_thumbnail_size(mut self, width: i32, height: i32) -> Self {
+        self.entries
+            .push(Entry::I32(TAG_JPEG_THUMBNAIL_SIZE, vec![width, height]));
+        self
     }
 
     /// Write every entry into `request`. An empty vector removes the tag ("set count to 0 and
@@ -2034,6 +2059,30 @@ impl Camera {
         on_result: Option<ResultListener>,
         initial: &RequestUpdate,
     ) -> Result<Camera> {
+        Self::open_format(
+            id,
+            width,
+            height,
+            AIMAGE_FORMAT_YUV_420_888,
+            max_images,
+            on_state,
+            on_result,
+            initial,
+        )
+    }
+
+    /// As [`Camera::open_with`], selecting the `AImageReader` output format (e.g.
+    /// [`AIMAGE_FORMAT_YUV_420_888`] or [`AIMAGE_FORMAT_JPEG`]).
+    pub fn open_format(
+        id: &str,
+        width: i32,
+        height: i32,
+        format: i32,
+        max_images: i32,
+        on_state: Option<StateListener>,
+        on_result: Option<ResultListener>,
+        initial: &RequestUpdate,
+    ) -> Result<Camera> {
         ensure_loaded()?;
         let manager = Manager::new()?;
         let c_id = CString::new(id).map_err(|_| CameraError::BadCameraId)?;
@@ -2041,8 +2090,8 @@ impl Camera {
         // Fail on an unsupported size here rather than letting session configuration fail later
         // with a status that does not say which stream was wrong.
         let characteristics = manager.characteristics(&c_id)?;
-        let sizes = characteristics.output_sizes(AIMAGE_FORMAT_YUV_420_888);
-        if sizes.is_empty() {
+        let sizes = characteristics.output_sizes(format);
+        if sizes.is_empty() && format == AIMAGE_FORMAT_YUV_420_888 {
             return Err(CameraError::NoSuchCamera(id.to_owned()));
         }
         if !sizes.contains(&(width, height)) {
@@ -2078,13 +2127,7 @@ impl Camera {
 
         check_media("AImageReader_new", unsafe {
             // SAFETY: out-parameter written only on success.
-            AImageReader_new(
-                width,
-                height,
-                AIMAGE_FORMAT_YUV_420_888,
-                max_images,
-                &mut g.reader,
-            )
+            AImageReader_new(width, height, format, max_images, &mut g.reader)
         })?;
 
         // Into the guard *before* the call that registers it: a failing
@@ -2464,6 +2507,18 @@ pub struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     fn new(image: *mut AImage) -> Result<Frame<'a>> {
+        // Ensure `AImage_delete` runs if any metadata query fails before `Frame` takes ownership.
+        struct ImageGuard(*mut AImage);
+        impl Drop for ImageGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` came from AImageReader_acquire* and is not owned by a Frame.
+                    unsafe { AImage_delete(self.0) };
+                }
+            }
+        }
+        let mut guard = ImageGuard(image);
+
         let mut width = 0;
         let mut height = 0;
         let mut format = 0;
@@ -2496,14 +2551,18 @@ impl<'a> Frame<'a> {
                     "AImage_getPlaneData",
                     AImage_getPlaneData(image, i, &mut data, &mut len),
                 )?;
-                check_media(
-                    "AImage_getPlaneRowStride",
-                    AImage_getPlaneRowStride(image, i, &mut row_stride),
-                )?;
-                check_media(
-                    "AImage_getPlanePixelStride",
-                    AImage_getPlanePixelStride(image, i, &mut pixel_stride),
-                )?;
+                // Compressed BLOB formats such as JPEG have no row/pixel stride; NDK returns
+                // AMEDIA_ERROR_UNSUPPORTED if queried.
+                if format != AIMAGE_FORMAT_JPEG {
+                    check_media(
+                        "AImage_getPlaneRowStride",
+                        AImage_getPlaneRowStride(image, i, &mut row_stride),
+                    )?;
+                    check_media(
+                        "AImage_getPlanePixelStride",
+                        AImage_getPlanePixelStride(image, i, &mut pixel_stride),
+                    )?;
+                }
             }
             planes.push(Plane {
                 data,
@@ -2513,6 +2572,7 @@ impl<'a> Frame<'a> {
             });
         }
 
+        guard.0 = null_mut();
         Ok(Frame {
             image,
             width,
