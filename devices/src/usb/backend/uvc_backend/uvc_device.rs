@@ -236,7 +236,6 @@ impl UvcDevice {
         transfer: &mut UvcTransfer,
         stream: &Arc<Mutex<StreamState>>,
         has_pending_in: &Arc<AtomicBool>,
-        job_queue: &Arc<AsyncJobQueue>,
         camera_slot: usize,
     ) -> BackendResult<()> {
         transfer.actual_length = 0;
@@ -291,7 +290,6 @@ impl UvcDevice {
                 is_device_to_host,
                 stream,
                 has_pending_in,
-                job_queue,
                 camera_slot,
             ),
             _ => Reply::Stall,
@@ -387,7 +385,6 @@ impl UvcDevice {
         is_device_to_host: bool,
         stream: &Arc<Mutex<StreamState>>,
         has_pending_in: &Arc<AtomicBool>,
-        job_queue: &Arc<AsyncJobQueue>,
         camera_slot: usize,
     ) -> Reply {
         let selector = (setup.value >> 8) as u8;
@@ -439,7 +436,7 @@ impl UvcDevice {
                 let streaming =
                     matches!(sizes, Some((frame, payload)) if frame != 0 && payload != 0);
                 if !streaming {
-                    UvcDevice::stop_stream_inner(stream, has_pending_in, job_queue, camera_slot);
+                    UvcDevice::stop_stream_inner(stream, has_pending_in, camera_slot);
                     info!("uvc: streaming committed=false");
                     return Reply::Ack;
                 }
@@ -747,44 +744,29 @@ impl UvcDevice {
         Ok(())
     }
 
-    /// Drops any stream the guest may be running and cancels parked bulk IN
-    /// transfers.
+    /// Drops any stream the guest may be running while leaving parked bulk IN
+    /// transfers queued for xHCI cancellation or a later COMMIT.
     fn stop_stream(&self) {
-        UvcDevice::stop_stream_inner(
-            &self.stream,
-            &self.has_pending_in,
-            &self.transfer_job_queue,
-            self.camera_slot,
-        );
+        UvcDevice::stop_stream_inner(&self.stream, &self.has_pending_in, self.camera_slot);
     }
 
     fn stop_stream_inner(
         stream: &Arc<Mutex<StreamState>>,
         has_pending_in: &Arc<AtomicBool>,
-        job_queue: &Arc<AsyncJobQueue>,
         camera_slot: usize,
     ) {
-        has_pending_in.store(false, Ordering::SeqCst);
         camera::set_streaming(camera_slot, None);
-        let parked: Vec<Arc<Mutex<Option<UvcTransfer>>>> = {
+        let still_pending = {
             let mut guard = stream.lock();
             guard.committed = false;
             guard.restart();
-            guard.pending_in.drain(..).collect()
+            // Leave parked bulk IN transfers in `pending_in` so xHCI Stop
+            // Endpoint cancels them via `UvcTransferHandle::cancel()` (or a
+            // subsequent COMMIT wakes them) rather than completing them with
+            // `TransferStatus::Cancelled` while the xHCI ring is still Running.
+            !guard.pending_in.is_empty()
         };
-        for arc_transfer in parked {
-            if let Some(mut transfer) = arc_transfer.lock().take() {
-                transfer.set_status(TransferStatus::Cancelled);
-                let slot = Mutex::new(Some(transfer));
-                if let Err(e) = job_queue.queue_job(move || {
-                    if let Some(t) = slot.lock().take() {
-                        t.complete_transfer();
-                    }
-                }) {
-                    error!("uvc: failed to complete cancelled transfer on stop_stream: {e:#}");
-                }
-            }
-        }
+        has_pending_in.store(still_pending, Ordering::SeqCst);
     }
 }
 
@@ -825,7 +807,6 @@ impl BackendDevice for UvcDevice {
 
         match endpoint {
             0 => {
-                let job_queue_for_ctrl = job_queue.clone();
                 job_queue
                     .queue_job(move || {
                         let mut transfer = match arc_transfer.lock().take() {
@@ -836,7 +817,6 @@ impl BackendDevice for UvcDevice {
                             &mut transfer,
                             &stream,
                             &has_pending_in,
-                            &job_queue_for_ctrl,
                             camera_slot,
                         ) {
                             error!("uvc: control transfer failed: {e:#}");

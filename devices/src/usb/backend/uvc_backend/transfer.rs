@@ -113,8 +113,6 @@ impl GenericTransferHandle for UvcTransferHandle {
             }) {
                 error!("uvc: failed to queue cancelled transfer completion: {e:#}");
             }
-        } else {
-            transfer.complete_transfer();
         }
         Ok(())
     }
