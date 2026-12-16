@@ -447,8 +447,12 @@ const BINDER_THREAD_POOL_SIZE: u32 = 4;
 
 const ACAMERA_OK: i32 = 0;
 const AMEDIA_OK: i32 = 0;
+const AMEDIA_ERROR_UNSUPPORTED: i32 = -10002;
 const AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE: i32 = -30001;
 
+/// `HAL_PIXEL_FORMAT_BLOB`: underlying HAL buffer format that AOSP `NdkImageReader` stamps onto
+/// acquired `AImage`s opened with `AIMAGE_FORMAT_JPEG`.
+const HAL_PIXEL_FORMAT_BLOB: i32 = 0x21;
 /// `AIMAGE_FORMAT_YUV_420_888`: the flexible planar YUV every device supports. The concrete layout
 /// (NV12, NV21 or I420) is not part of the format -- it is read back per frame from the plane
 /// strides, which is what [`Frame::layout`] does.
@@ -2551,17 +2555,22 @@ impl<'a> Frame<'a> {
                     "AImage_getPlaneData",
                     AImage_getPlaneData(image, i, &mut data, &mut len),
                 )?;
-                // Compressed BLOB formats such as JPEG have no row/pixel stride; NDK returns
-                // AMEDIA_ERROR_UNSUPPORTED if queried.
-                if format != AIMAGE_FORMAT_JPEG {
-                    check_media(
-                        "AImage_getPlaneRowStride",
-                        AImage_getPlaneRowStride(image, i, &mut row_stride),
-                    )?;
-                    check_media(
-                        "AImage_getPlanePixelStride",
-                        AImage_getPlanePixelStride(image, i, &mut pixel_stride),
-                    )?;
+                // Compressed BLOB formats (AIMAGE_FORMAT_JPEG, which AOSP NdkImageReader stamps
+                // with HAL_PIXEL_FORMAT_BLOB = 0x21 on acquired AImages) have no row/pixel stride;
+                // NDK returns AMEDIA_ERROR_UNSUPPORTED if queried.
+                if format != AIMAGE_FORMAT_JPEG && format != HAL_PIXEL_FORMAT_BLOB {
+                    let rs = AImage_getPlaneRowStride(image, i, &mut row_stride);
+                    if rs == AMEDIA_ERROR_UNSUPPORTED {
+                        row_stride = 0;
+                    } else {
+                        check_media("AImage_getPlaneRowStride", rs)?;
+                    }
+                    let ps = AImage_getPlanePixelStride(image, i, &mut pixel_stride);
+                    if ps == AMEDIA_ERROR_UNSUPPORTED {
+                        pixel_stride = 0;
+                    } else {
+                        check_media("AImage_getPlanePixelStride", ps)?;
+                    }
                 }
             }
             planes.push(Plane {
