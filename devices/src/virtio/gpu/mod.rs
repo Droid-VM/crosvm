@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 mod edid;
+mod boot_pool;
 mod parameters;
 mod protocol;
 mod snapshot;
@@ -204,10 +205,15 @@ struct FenceDescriptor {
 pub struct FenceState {
     descs: Vec<FenceDescriptor>,
     completed_fences: BTreeMap<VirtioGpuRing, u64>,
+    // Renderer IDs must not be reused when a guest resets its fence counters.
+    // Response headers still carry the guest's original fence ID.
+    last_fence_id: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 struct FenceStateSnapshot {
+    #[serde(default)]
+    last_fence_id: u64,
     // Customize serialization to avoid errors when trying to use objects as keys in JSON
     // dictionaries.
     #[serde(
@@ -218,9 +224,27 @@ struct FenceStateSnapshot {
 }
 
 impl FenceState {
+    fn allocate_fence_id(&mut self, ring: &VirtioGpuRing) -> Option<u64> {
+        let id = self.last_fence_id.checked_add(1)?;
+        // The legacy virgl global-fence callback carries only 32 bits. Never
+        // wrap it into an ID that could refer to another queue generation.
+        if *ring == VirtioGpuRing::Global && id > u32::MAX as u64 {
+            return None;
+        }
+        self.last_fence_id = id;
+        Some(id)
+    }
+
+    fn reset(&mut self) {
+        self.descs.clear();
+        self.completed_fences.clear();
+        // Keep last_fence_id: a renderer callback may arrive after reactivation.
+    }
+
     fn snapshot(&self) -> FenceStateSnapshot {
         assert!(self.descs.is_empty(), "can't snapshot with pending fences");
         FenceStateSnapshot {
+            last_fence_id: self.last_fence_id,
             completed_fences: self.completed_fences.clone(),
         }
     }
@@ -228,6 +252,10 @@ impl FenceState {
     fn restore(&mut self, snapshot: FenceStateSnapshot) {
         assert!(self.descs.is_empty(), "can't restore activated device");
         self.completed_fences = snapshot.completed_fences;
+        self.last_fence_id = self
+            .last_fence_id
+            .max(snapshot.last_fence_id)
+            .max(self.completed_fences.values().copied().max().unwrap_or(0));
     }
 }
 
@@ -438,9 +466,11 @@ where
                 }
 
                 // Update the last completed fence for this context
-                fence_state
+                let last_completed = fence_state
                     .completed_fences
-                    .insert(ring, completed_fence.fence_id);
+                    .entry(ring)
+                    .or_default();
+                *last_completed = (*last_completed).max(completed_fence.fence_id);
             }
 
             if signal {
@@ -455,6 +485,110 @@ pub struct ReturnDescriptor {
     pub len: u32,
 }
 
+#[cfg(test)]
+mod fence_reset_tests {
+    use super::*;
+    use crate::virtio::descriptor_utils::create_descriptor_chain;
+    use crate::virtio::descriptor_utils::DescriptorType;
+    use std::sync::atomic::AtomicUsize;
+    use vm_memory::GuestAddress;
+
+    #[derive(Clone, Default)]
+    struct TestQueue(Arc<AtomicUsize>);
+
+    impl QueueReader for TestQueue {
+        fn pop(&self) -> Option<DescriptorChain> {
+            None
+        }
+        fn add_used(&self, _: DescriptorChain, _: u32) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn signal_used(&self) {}
+    }
+
+    #[test]
+    fn reset_drops_old_descriptors_and_late_callbacks_cannot_complete_new_work() {
+        for ring in [
+            VirtioGpuRing::Global,
+            VirtioGpuRing::ContextSpecific { ctx_id: 9, ring_idx: 1 },
+        ] {
+            let mem = GuestMemory::new(&[(GuestAddress(0), 0x1000)]).unwrap();
+            let queue = TestQueue::default();
+            let resources = Arc::new(Mutex::new(Some(FenceHandlerActivationResources {
+                mem: mem.clone(),
+                ctrl_queue: queue.clone(),
+            })));
+            let state = Arc::new(Mutex::new(FenceState::default()));
+            let handler = create_fence_handler(resources.clone(), state.clone());
+            let enqueue = || {
+                let mut state = state.lock();
+                let id = state.allocate_fence_id(&ring).unwrap();
+                state.descs.push(FenceDescriptor {
+                    ring: ring.clone(),
+                    fence_id: id,
+                    desc_chain: create_descriptor_chain(
+                        &mem,
+                        GuestAddress(0x100),
+                        GuestAddress(0x400),
+                        vec![(DescriptorType::Writable, 24)],
+                        0,
+                    ).unwrap(),
+                    len: 24,
+                });
+                id
+            };
+            let complete = |fence_id| {
+                let (flags, ctx_id, ring_idx) = match ring {
+                    VirtioGpuRing::Global => (0, 0, 0),
+                    VirtioGpuRing::ContextSpecific { ctx_id, ring_idx } =>
+                        (VIRTIO_GPU_FLAG_INFO_RING_IDX, ctx_id, ring_idx),
+                };
+                handler.call(RutabagaFence { flags, fence_id, ctx_id, ring_idx });
+            };
+            let old = enqueue();
+            resources.lock().take();
+            state.lock().reset();
+            *resources.lock() = Some(FenceHandlerActivationResources {
+                mem: mem.clone(),
+                ctrl_queue: queue.clone(),
+            });
+            let new = enqueue();
+            complete(old);
+            assert_eq!(queue.0.load(Ordering::SeqCst), 0);
+            complete(new);
+            complete(old);
+            complete(new);
+            assert_eq!(queue.0.load(Ordering::SeqCst), 1);
+            assert_eq!(state.lock().completed_fences[&ring], new);
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_ids_and_legacy_snapshot_uses_completed_watermark() {
+        let mut state = FenceState::default();
+        let first = state.allocate_fence_id(&VirtioGpuRing::Global).unwrap();
+        let snapshot = state.snapshot();
+        state.reset();
+        state.restore(snapshot);
+        assert!(state.allocate_fence_id(&VirtioGpuRing::Global).unwrap() > first);
+        state.restore(FenceStateSnapshot {
+            last_fence_id: 0,
+            completed_fences: BTreeMap::from([(VirtioGpuRing::Global, 100)]),
+        });
+        assert_eq!(state.allocate_fence_id(&VirtioGpuRing::Global), Some(101));
+    }
+
+    #[test]
+    fn fence_ids_never_wrap_in_renderer_callbacks() {
+        let mut state = FenceState { last_fence_id: u32::MAX as u64, ..Default::default() };
+        assert_eq!(state.allocate_fence_id(&VirtioGpuRing::Global), None);
+        let ring = VirtioGpuRing::ContextSpecific { ctx_id: 9, ring_idx: 1 };
+        assert_eq!(state.allocate_fence_id(&ring), Some(u32::MAX as u64 + 1));
+        state.last_fence_id = u64::MAX;
+        assert_eq!(state.allocate_fence_id(&ring), None);
+    }
+}
+
 /// A RESOURCE_FLUSH whose virtio fence completion is parked on a display fence: the zero-copy
 /// flip handed back a sync_file that signals when the display has finished reading the flipped
 /// buffer, and the guest (which dma_fence-waits this virtio fence in its plane update) must not
@@ -464,18 +598,15 @@ struct PendingFlipFence {
     ring: VirtioGpuRing,
     fence_id: u64,
     fence: SafeDescriptor,
-    /// Safety valve: a display that never signals (surface torn down mid-flip, HWC stall) must
-    /// not freeze the guest compositor.  Past this instant the fence is completed regardless.
+    /// Diagnostic deadline. Expiry never releases the guest source while the blit may read it.
     deadline: std::time::Instant,
     /// Whether the fd has been added to the worker's WaitContext yet.
     registered: bool,
 }
 
-/// How long a flip completion fence may stay unsignaled before it is force-completed.  Three
-/// 120Hz vsyncs -- generous for a healthy display, small enough that a torn-down surface only
-/// hiccups the guest instead of stalling it (the guest side waits with its own multi-second
-/// timeout, which would otherwise be the visible failure).
-const FLIP_FENCE_TIMEOUT: Duration = Duration::from_millis(25);
+/// Poll periodically even if WaitContext registration fails. A delayed fence must not tell
+/// the guest that it can recycle pages which the host GPU is still reading.
+const FLIP_FENCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Frontend {
     fence_state: Arc<Mutex<FenceState>>,
@@ -497,9 +628,9 @@ impl Frontend {
     fn register_flip_fences(&mut self, wait_ctx: &WaitContext<WorkerToken>) {
         for pending in self.pending_flip_fences.iter_mut() {
             if !pending.registered {
-                // Registration failure is not fatal: the deadline path still completes it.
+                // Registration failure is not fatal: the deadline path polls the fd again.
                 if let Err(e) = wait_ctx.add(&pending.fence, WorkerToken::FlipFence) {
-                    base::warn!("failed to poll flip fence, falling back to timeout: {}", e);
+                    base::warn!("failed to register flip fence, falling back to polling: {}", e);
                 }
                 pending.registered = true;
             }
@@ -507,12 +638,12 @@ impl Frontend {
     }
 
     /// The nearest deadline among pending flip fences, if any -- the worker bounds its wait by
-    /// this so an unsignaled fence cannot stall the guest past `FLIP_FENCE_TIMEOUT`.
+    /// this so registration failures still get polled and stalled flips get diagnosed.
     fn next_flip_fence_deadline(&self) -> Option<std::time::Instant> {
         self.pending_flip_fences.iter().map(|f| f.deadline).min()
     }
 
-    /// Completes every pending flip fence that has signaled or passed its deadline.  Returns
+    /// Completes every pending flip fence that has signaled. Returns
     /// whether any completion was delivered (the caller then signals the ctrl queue).
     fn complete_flip_fences(
         &mut self,
@@ -531,17 +662,21 @@ impl Frontend {
                 revents: 0,
             };
             // SAFETY: pfd points at a valid pollfd for the duration of the call.
-            let signaled = unsafe { libc::poll(&mut pfd, 1, 0) } > 0;
+            let signaled = unsafe { libc::poll(&mut pfd, 1, 0) } > 0
+                && pfd.revents & (libc::POLLIN | libc::POLLERR) != 0;
             if !signaled && now < pending.deadline {
                 i += 1;
                 continue;
             }
             if !signaled {
                 base::warn!(
-                    "flip fence {} timed out after {:?}; completing anyway",
+                    "flip fence {} still pending after {:?}; retaining guest source",
                     pending.fence_id,
                     FLIP_FENCE_TIMEOUT
                 );
+                self.pending_flip_fences[i].deadline = now + FLIP_FENCE_TIMEOUT;
+                i += 1;
+                continue;
             }
             let pending = self.pending_flip_fences.remove(i);
             if pending.registered {
@@ -662,8 +797,9 @@ impl Frontend {
             GpuCommand::ResourceAttachBacking(info) => {
                 let available_bytes = reader.available_bytes();
                 if available_bytes != 0 {
-                    let entry_count =
-                        checked_entry_count(info.nr_entries.to_native(), available_bytes)?;
+                    let resource_id = info.resource_id.to_native();
+                    let nr_entries = info.nr_entries.to_native();
+                    let entry_count = checked_entry_count(nr_entries, available_bytes)?;
                     let mut vecs = Vec::with_capacity(entry_count);
                     for _ in 0..entry_count {
                         match reader.read_obj::<virtio_gpu_mem_entry>() {
@@ -675,15 +811,43 @@ impl Frontend {
                             Err(_) => return Err(GpuResponse::ErrUnspec),
                         }
                     }
-                    self.virtio_gpu
-                        .attach_backing(info.resource_id.to_native(), mem, vecs)
+                    // The generic command-failure log carries no resource id, so a
+                    // rejected attach cannot be tied to a resource. Report the id,
+                    // the requested and accepted entry counts, and the first entry
+                    // so a guest-side page list can be checked against the guest's
+                    // own record of what it sent.
+                    let first = vecs.first().map(|&(a, l)| (a.0, l));
+                    let result = self.virtio_gpu.attach_backing(resource_id, mem, vecs);
+                    match &result {
+                        Ok(_) => info!(
+                            "GPU RESOURCE_ATTACH_BACKING complete id={} nr_entries={} first_entry={:?}",
+                            resource_id, entry_count, first
+                        ),
+                        Err(response) => {
+                            error!(
+                                "GPU RESOURCE_ATTACH_BACKING failed id={} nr_entries={} accepted={} \
+                                 available_bytes={} first_entry={:?} result={}",
+                                resource_id, nr_entries, entry_count, available_bytes, first, response
+                            );
+                        }
+                    }
+                    result
                 } else {
                     error!("missing data for command {:?}", cmd);
                     Err(GpuResponse::ErrUnspec)
                 }
             }
             GpuCommand::ResourceDetachBacking(info) => {
-                self.virtio_gpu.detach_backing(info.resource_id.to_native())
+                let resource_id = info.resource_id.to_native();
+                let result = self.virtio_gpu.detach_backing(resource_id);
+                match &result {
+                    Ok(_) => info!("GPU RESOURCE_DETACH_BACKING complete id={}", resource_id),
+                    Err(response) => error!(
+                        "GPU RESOURCE_DETACH_BACKING failed id={} result={}",
+                        resource_id, response
+                    ),
+                }
+                result
             }
             // pos is the guest's crtc_x/crtc_y for the cursor plane -- the image's top-left corner,
             // already hotspot-compensated, and SIGNED. Reading it unsigned turns a pointer against
@@ -743,8 +907,34 @@ impl Frontend {
                     flags: info.flags.to_native(),
                 };
 
-                self.virtio_gpu
-                    .resource_create_3d(resource_id, resource_create_3d)
+                info!(
+                    "GPU RESOURCE_CREATE_3D request id={} target={} format={} bind=0x{:08x} dims={}x{}x{} array={} last={} samples={} flags=0x{:08x}",
+                    resource_id,
+                    resource_create_3d.target,
+                    resource_create_3d.format,
+                    resource_create_3d.bind,
+                    resource_create_3d.width,
+                    resource_create_3d.height,
+                    resource_create_3d.depth,
+                    resource_create_3d.array_size,
+                    resource_create_3d.last_level,
+                    resource_create_3d.nr_samples,
+                    resource_create_3d.flags,
+                );
+                let result = self
+                    .virtio_gpu
+                    .resource_create_3d(resource_id, resource_create_3d);
+                match &result {
+                    Ok(response) => info!(
+                        "GPU RESOURCE_CREATE_3D response id={} result={}",
+                        resource_id, response
+                    ),
+                    Err(response) => error!(
+                        "GPU RESOURCE_CREATE_3D response id={} result={}",
+                        resource_id, response
+                    ),
+                }
+                result
             }
             GpuCommand::TransferToHost3d(info) => {
                 let ctx_id = info.hdr.ctx_id.to_native();
@@ -874,6 +1064,7 @@ impl Frontend {
                     VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM => DrmFormat::new(b'X', b'R', b'2', b'4'),
                     VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM => DrmFormat::new(b'A', b'R', b'2', b'4'),
                     VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM => DrmFormat::new(b'A', b'B', b'2', b'4'),
+                    VIRTIO_GPU_FORMAT_R16G16B16A16_FLOAT_DROIDVM => DrmFormat::new(b'A', b'B', b'4', b'H'),
                     _ => {
                         error!("unrecognized virtio-gpu format {}", virtio_gpu_format);
                         return Err(GpuResponse::ErrUnspec);
@@ -1003,6 +1194,7 @@ impl Frontend {
 
         if writer.available_bytes() != 0 {
             let mut fence_id = 0;
+            let mut renderer_fence_id = 0;
             let mut ctx_id = 0;
             let mut flags = 0;
             let mut ring_idx = 0;
@@ -1026,12 +1218,23 @@ impl Frontend {
                     ctx_id = ctrl_hdr.ctx_id.to_native();
                     ring_idx = ctrl_hdr.ring_idx;
 
-                    if let Some(fence) = flip_fence {
+                    let ring = match flags & VIRTIO_GPU_FLAG_INFO_RING_IDX {
+                        0 => VirtioGpuRing::Global,
+                        _ => VirtioGpuRing::ContextSpecific { ctx_id, ring_idx },
+                    };
+                    let allocated_id = self.fence_state.lock().allocate_fence_id(&ring);
+                    if let Some(id) = allocated_id {
+                        renderer_fence_id = id;
+                    }
+
+                    if allocated_id.is_none() {
+                        gpu_response = GpuResponse::ErrUnspec;
+                    } else if let Some(fence) = flip_fence {
                         deferred_flip = Some(fence);
                     } else {
                         let fence = RutabagaFence {
                             flags,
-                            fence_id,
+                            fence_id: renderer_fence_id,
                             ctx_id,
                             ring_idx,
                         };
@@ -1063,13 +1266,13 @@ impl Frontend {
                 };
                 self.fence_state.lock().descs.push(FenceDescriptor {
                     ring: ring.clone(),
-                    fence_id,
+                    fence_id: renderer_fence_id,
                     desc_chain,
                     len,
                 });
                 self.pending_flip_fences.push(PendingFlipFence {
                     ring,
-                    fence_id,
+                    fence_id: renderer_fence_id,
                     fence,
                     deadline: std::time::Instant::now() + FLIP_FENCE_TIMEOUT,
                     registered: false,
@@ -1086,10 +1289,10 @@ impl Frontend {
                 // In case the fence is signaled immediately after creation, don't add a return
                 // FenceDescriptor.
                 let mut fence_state = self.fence_state.lock();
-                if fence_id > *fence_state.completed_fences.get(&ring).unwrap_or(&0) {
+                if renderer_fence_id > *fence_state.completed_fences.get(&ring).unwrap_or(&0) {
                     fence_state.descs.push(FenceDescriptor {
                         ring,
-                        fence_id,
+                        fence_id: renderer_fence_id,
                         desc_chain,
                         len,
                     });
@@ -1416,6 +1619,11 @@ impl Worker {
         // so an unpaired resume is safe.)
         self.fence_handler_resources.lock().take();
         self.activation_resources = None;
+        // Descriptors and display fences belong to the queues being reset.
+        // Never return them through the replacement control queue. Renderer
+        // IDs keep increasing so late callbacks cannot retire new submissions.
+        self.fence_state.lock().reset();
+        self.state.pending_flip_fences.clear();
         // Drop all guest resources/contexts so the next guest (e.g. the OS after UEFI firmware
         // used then reset the device) can recreate resource ids from a clean slate.
         self.state
@@ -1723,6 +1931,8 @@ pub enum DisplayBackend {
     /// using the name given here. The entity holding the surface is expected to locate the service
     /// via this name, and pass the surface to it.
     Android(String),
+    #[cfg(feature = "kms_display")]
+    Kms { card: PathBuf, split: bool },
     #[cfg(feature = "vnc")]
     /// Start a VNC server for remote display access on a TCP address.
     ///
@@ -1751,6 +1961,27 @@ pub enum DisplayBackend {
         /// The lock is an artifact of `&self`, not of sharing: after `build`, one thread owns them.
         vnc_input: Arc<Mutex<VncBindingInput>>,
     },
+    #[cfg(feature = "webrtc")]
+    /// Serve the screen to browsers over WebRTC, hardware-encoded; `addr` is the plain-HTTP
+    /// listener for the viewer page and the offer/answer exchange.
+    WebRtc {
+        addr: String,
+        width: u32,
+        height: u32,
+        token: Option<String>,
+        stun: Vec<String>,
+        /// Whether H.265 is offered next to H.264 (`codec=auto`).
+        allow_h265: bool,
+        /// `bitrate=`, in bits per second: the encoder's fixed rate and REMB ceiling.
+        bitrate_bps: Option<u32>,
+        /// `adapt=`: whether REMB may lower the rate.
+        adapt: bool,
+        /// The screen's refresh rate, declared to the encoder.
+        frame_rate: u32,
+        /// Parked exactly as for `VncTcp`, for the same reason: the input devices are the same
+        /// per-screen tablet and keyboard, only the transport carrying the events differs.
+        input: Arc<Mutex<VncBindingInput>>,
+    },
 }
 
 impl DisplayBackend {
@@ -1766,12 +1997,16 @@ impl DisplayBackend {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             DisplayBackend::X(_) => "x",
             DisplayBackend::Stub => "stub",
+            #[cfg(feature = "kms_display")]
+            DisplayBackend::Kms { .. } => "kms",
             #[cfg(windows)]
             DisplayBackend::WinApi => "winapi",
             #[cfg(feature = "android_display")]
             DisplayBackend::Android(_) => "android",
             #[cfg(feature = "vnc")]
             DisplayBackend::VncTcp { .. } => "vnc",
+            #[cfg(feature = "webrtc")]
+            DisplayBackend::WebRtc { .. } => "webrtc",
         }
     }
 
@@ -1786,6 +2021,8 @@ impl DisplayBackend {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             DisplayBackend::X(display) => GpuDisplay::open_x(display.as_deref()),
             DisplayBackend::Stub => GpuDisplay::open_stub(),
+            #[cfg(feature = "kms_display")]
+            DisplayBackend::Kms { card, split } => GpuDisplay::open_kms(card, *split),
             #[cfg(windows)]
             DisplayBackend::WinApi => match wndproc_thread.take() {
                 Some(wndproc_thread) => GpuDisplay::open_winapi(
@@ -1821,11 +2058,41 @@ impl DisplayBackend {
                     input.keyboard,
                 )
             }
+            #[cfg(feature = "webrtc")]
+            DisplayBackend::WebRtc {
+                addr,
+                width,
+                height,
+                token,
+                stun,
+                allow_h265,
+                bitrate_bps,
+                adapt,
+                frame_rate,
+                input,
+            } => {
+                let input = std::mem::take(&mut *input.lock());
+                GpuDisplay::open_webrtc(
+                    addr,
+                    *width,
+                    *height,
+                    token.clone(),
+                    stun.clone(),
+                    *allow_h265,
+                    *bitrate_bps,
+                    *adapt,
+                    *frame_rate,
+                    input.tablet,
+                    input.keyboard,
+                )
+            }
         }
     }
 }
 
 pub struct Gpu {
+    boot_drm_pool: Option<[u8; boot_pool::CONFIG_SIZE]>,
+    vram_budget: Option<[u8; boot_pool::VRAM_CONFIG_SIZE]>,
     exit_evt_wrtube: SendTube,
     pub gpu_control_tube: Option<Tube>,
     mapper: Arc<Mutex<Option<Box<dyn SharedMemoryMapper>>>>,
@@ -1941,7 +2208,18 @@ fn set_gpu_worker_rt_prio() {
     }
 }
 
+/// DroidVM default host3d VRAM budget (MiB) when `--gpu vram-mb=` is absent.
+const DEFAULT_VRAM_MB: u64 = 2048;
+
 impl Gpu {
+    /// Describe a fixed DRM arena shared at boot. The caller obtains the range
+    /// from the VM layout, never from a blob response or a guest address.
+    pub fn set_boot_drm_pool(&mut self, base: u64, size: u64) -> anyhow::Result<()> {
+        self.boot_drm_pool = Some(boot_pool::descriptor(base, size)
+            .ok_or_else(|| anyhow!("invalid boot DRM pool range"))?);
+        Ok(())
+    }
+
     pub fn new(
         exit_evt_wrtube: SendTube,
         gpu_control_tube: Tube,
@@ -2026,6 +2304,10 @@ impl Gpu {
 
         let mapper: Arc<Mutex<Option<Box<dyn SharedMemoryMapper>>>> = Arc::new(Mutex::new(None));
         Gpu {
+            boot_drm_pool: None,
+            vram_budget: boot_pool::vram_descriptor(
+                gpu_parameters.vram_mb.unwrap_or(DEFAULT_VRAM_MB) << 20,
+            ),
             exit_evt_wrtube,
             gpu_control_tube: Some(gpu_control_tube),
             mapper,
@@ -2361,6 +2643,12 @@ impl VirtioDevice for Gpu {
 
     fn features(&self) -> u64 {
         let mut virtio_gpu_features = 1 << VIRTIO_GPU_F_EDID;
+        if self.boot_drm_pool.is_some() {
+            virtio_gpu_features |= 1 << boot_pool::FEATURE;
+        }
+        if self.vram_budget.is_some() {
+            virtio_gpu_features |= 1 << boot_pool::VRAM_FEATURE;
+        }
 
         // If a non-2D component is specified, enable 3D features.  It is possible to run display
         // contexts without 3D backend (i.e, gfxstream / virglrender), so check for that too.
@@ -2388,7 +2676,15 @@ impl VirtioDevice for Gpu {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        copy_config(data, 0, self.get_config().as_bytes(), offset);
+        let mut config = [0u8; boot_pool::VRAM_CONFIG_OFFSET + boot_pool::VRAM_CONFIG_SIZE];
+        config[..16].copy_from_slice(self.get_config().as_bytes());
+        if let Some(pool) = self.boot_drm_pool {
+            config[16..boot_pool::VRAM_CONFIG_OFFSET].copy_from_slice(&pool);
+        }
+        if let Some(vram) = self.vram_budget {
+            config[boot_pool::VRAM_CONFIG_OFFSET..].copy_from_slice(&vram);
+        }
+        copy_config(data, 0, &config, offset);
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {

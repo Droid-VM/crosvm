@@ -226,11 +226,26 @@ struct GrowablePool {
 ///
 /// 1. `vm_memory::MemoryRegionPurpose`: give it its own variant. Sharing an existing variant means
 ///    sharing that pool's region, which is exactly what the separate variants exist to prevent.
-/// 2. `aarch64/src/lib.rs`: carve the region out after guest RAM and collect its `(gpa, size)`.
+/// 2. `aarch64/src/lib.rs`: add a `PoolSpec` to `pool_specs()` and collect the region's
+///    `(gpa, size)` in the layout loop.
 /// 3. Here: one more `create_pool_node()` call, named `<consumer>_<side>`.
 /// 4. The consuming driver: find the node by that name prefix.
 ///
-/// Nothing else needs touching, because both of the things that read this node are generic:
+/// # The two that fail silently
+///
+/// Most of the matches a new purpose has to appear in are exhaustive, so the compiler names them
+/// one at a time. Two are not, and a pool that skips them builds, boots, and is wrong:
+///
+/// * `vm_memory::GuestMemory::check_host_access` ends in `other => Err(ProtectedMemoryAccess)`.
+///   A purpose missing from it is unreachable *from the host* in every protected VM -- every
+///   `get_slice_at_addr` into the pool fails, which surfaces as EFAULT from whatever ioctl was
+///   being served and reads like a guest bug.
+/// * `hypervisor::gunyah`'s `is_pool` is a `matches!`. A purpose missing from it is SHARE'd at
+///   `full_size` instead of its boot-share length **and skips the folio preparation and the
+///   mlock entirely** -- so the pool is unpinned memory under a stage-2 mapping the resource
+///   manager will never update, which is the failure the mlock check exists to refuse.
+///
+/// Everything else about the node is generic, because both of the things that read it are:
 ///
 /// * The Gunyah RM blesses the range by matching this node's `reg` against the lend=false
 ///   memparcel registered before VM start (`vm_creation.c
@@ -380,7 +395,15 @@ fn create_cpu_nodes(
     Ok(())
 }
 
-fn create_gic_node(fdt: &mut Fdt, is_gicv3: bool, num_cpus: u64) -> Result<()> {
+/// `mbi`: GICv3 message-based interrupts (`--mbi-spis`) as (first INTID, number of SPIs, doorbell
+/// frame). The binding's `mbi-ranges` and `mbi-alias` make the GIC an MSI controller for Linux,
+/// and edk2's GunyahMbiAcpiDxe turns the same two properties into the MADT's GIC MSI Frame.
+fn create_gic_node(
+    fdt: &mut Fdt,
+    is_gicv3: bool,
+    num_cpus: u64,
+    mbi: Option<(u32, u32, u64)>,
+) -> Result<()> {
     let mut gic_reg_prop = [AARCH64_GIC_DIST_BASE, AARCH64_GIC_DIST_SIZE, 0, 0];
 
     let intc_node = fdt.root_mut().subnode_mut("intc")?;
@@ -399,6 +422,11 @@ fn create_gic_node(fdt: &mut Fdt, is_gicv3: bool, num_cpus: u64) -> Result<()> {
     intc_node.set_prop("phandle", PHANDLE_GIC)?;
     intc_node.set_prop("#address-cells", 2u32)?;
     intc_node.set_prop("#size-cells", 2u32)?;
+    if let Some((base_intid, count, frame)) = mbi {
+        intc_node.set_prop("msi-controller", ())?;
+        intc_node.set_prop("mbi-ranges", &[base_intid, count])?;
+        intc_node.set_prop("mbi-alias", frame)?;
+    }
     add_symbols_entry(fdt, "intc", "/intc")?;
     Ok(())
 }
@@ -490,6 +518,26 @@ fn create_serial_nodes(fdt: &mut Fdt, serial_devices: &[SerialDeviceInfo]) -> Re
 /// emulates a level line over that edge via its `irq_asserted` latch. A LEVEL
 /// declaration here would leave the GIC line asserted after EOI (crosvm never
 /// deasserts an edge irqfd) and storm the guest with "irq N: nobody cared".
+/// A virtio-mmio transport (--virtio-mmio-block): the generic "virtio,mmio" binding, a level SPI
+/// like a virtio-pci INTx (or an edge SPI with --virtio-mmio-edge-irq: the type must match the
+/// irqfd, see the SBSA UART above), and coherent DMA (guest RAM is shared, there is no IOMMU or
+/// pool).
+fn create_virtio_mmio_node(fdt: &mut Fdt, base: u64, size: u64, irq: u32, edge: bool) -> Result<()> {
+    let reg = [base, size];
+    let irq_type = if edge {
+        IRQ_TYPE_EDGE_RISING
+    } else {
+        IRQ_TYPE_LEVEL_HIGH
+    };
+    let interrupts = [GIC_FDT_IRQ_TYPE_SPI, irq, irq_type];
+    let node = fdt.root_mut().subnode_mut(&format!("virtio_mmio@{:x}", base))?;
+    node.set_prop("compatible", "virtio,mmio")?;
+    node.set_prop("reg", &reg)?;
+    node.set_prop("interrupts", &interrupts)?;
+    node.set_prop("dma-coherent", ())?;
+    Ok(())
+}
+
 fn create_sbsa_uart_node(fdt: &mut Fdt, base: u64, irq: u32) -> Result<()> {
     let reg = [base, 0x1000u64];
     let interrupts = [GIC_FDT_IRQ_TYPE_SPI, irq, IRQ_TYPE_EDGE_RISING];
@@ -692,6 +740,7 @@ fn create_pci_nodes(
     cfg: PciConfigRegion,
     ranges: &[PciRange],
     dma_pool_phandle: Option<u32>,
+    msi: bool,
 ) -> Result<()> {
     // Add devicetree nodes describing a PCI generic host controller.
     // See Documentation/devicetree/bindings/pci/host-generic-pci.txt in the kernel
@@ -755,6 +804,10 @@ fn create_pci_nodes(
     pci_node.set_prop("interrupt-map", interrupts)?;
     pci_node.set_prop("interrupt-map-mask", &masks)?;
     pci_node.set_prop("dma-coherent", ())?;
+    if msi {
+        // MSI/MSI-X through the GIC's MBI SPIs (create_gic_node); INTx stays for the rest.
+        pci_node.set_prop("msi-parent", PHANDLE_GIC)?;
+    }
     if let Some(dma_pool_phandle) = dma_pool_phandle {
         pci_node.set_prop("memory-region", dma_pool_phandle)?;
     }
@@ -994,6 +1047,8 @@ pub fn create_fdt(
     gpu_resv: Option<(u64, u64)>,
     gpu_guest_resv: Option<(u64, u64, u64, u64)>,
     venus_resv: Option<(u64, u64)>,
+    media_resv: Option<(u64, u64)>,
+    media_guest_resv: Option<(u64, u64)>,
     test_pool_resv: Vec<(u64, u64, u64, u64)>,
     shim_handoff_resv: Option<(u64, u64)>,
     drm2kgsl_resv: Option<(u64, u64)>,
@@ -1010,6 +1065,8 @@ pub fn create_fdt(
     smbios: &SmbiosOptions,
     pflash_cfg: Option<PflashDtConfig>,
     sbsa_uart_cfg: Option<(u64, u32, bool)>,
+    virtio_mmio: &[(u64, u64, u32, bool)],
+    mbi: Option<(u32, u32, u64)>,
 ) -> Result<()> {
     let mut fdt = Fdt::new(&[]);
     let mut phandles_key_cache = Vec::new();
@@ -1157,6 +1214,23 @@ pub fn create_fdt(
         create_pool_node(&mut fdt, "venus_host", gpa, size, None, None)?;
     }
 
+    // virtio-media's host-alloc buffer pool: the host media device sub-allocates every host-owned
+    // V4L2 buffer from it and the guest driver maps them at this base plus the pool-relative
+    // offset QUERYBUF answered with -- the same contract as gfx_host, one layer up. On Gunyah
+    // this node is also what makes the 4 GiB shared-memory BAR unnecessary; the 64-bit MMIO
+    // window has room for exactly one of those and the GPU has it.
+    if let Some((gpa, size)) = media_resv {
+        create_pool_node(&mut fdt, "media_host", gpa, size, None, None)?;
+    }
+
+    // virtio-media's guest-alloc buffer pool: the guest driver owns a drm_buddy allocator over
+    // this range and cuts the buffers it produces out of it -- bitstreams to decode, raw frames
+    // to encode -- handing the host bare guest-physical scatter-gather lists that resolve into
+    // these pages. Same shape as gpu_guest, and like it the host allocates nothing here.
+    if let Some((gpa, size)) = media_guest_resv {
+        create_pool_node(&mut fdt, "media_guest", gpa, size, None, None)?;
+    }
+
     create_cpu_nodes(
         &mut fdt,
         num_cpus,
@@ -1166,7 +1240,7 @@ pub fn create_fdt(
         dynamic_power_coefficient,
         cpu_frequencies.clone(),
     )?;
-    create_gic_node(&mut fdt, is_gicv3, num_cpus as u64)?;
+    create_gic_node(&mut fdt, is_gicv3, num_cpus as u64, mbi)?;
     create_timer_node(&mut fdt, num_cpus)?;
     if use_pmu {
         create_pmu_node(&mut fdt, num_cpus)?;
@@ -1175,8 +1249,11 @@ pub fn create_fdt(
     if let Some((base, irq, _is_console)) = sbsa_uart_cfg {
         create_sbsa_uart_node(&mut fdt, base, irq)?;
     }
+    for &(base, size, irq, edge) in virtio_mmio {
+        create_virtio_mmio_node(&mut fdt, base, size, irq, edge)?;
+    }
     create_psci_node(&mut fdt, &psci_version)?;
-    create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges, dma_pool_phandle)?;
+    create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges, dma_pool_phandle, mbi.is_some())?;
     create_rtc_node(&mut fdt)?;
     create_gpio_node(&mut fdt)?;
     if let Some((bat_mmio_base, bat_irq)) = bat_mmio_base_and_irq {

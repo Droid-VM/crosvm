@@ -154,7 +154,7 @@ pub struct CpuOptions {
 /// for the user is what produced the silent race this replaces, where a VNC server and an Android
 /// display service configured together left the app's Surface waiting forever on a binder that was
 /// never registered.
-#[cfg(any(feature = "vnc", feature = "android_display"))]
+#[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayScreen {
     /// virtio-gpu scanout 0.
@@ -169,7 +169,7 @@ pub enum DisplayScreen {
     Simplefb,
 }
 
-#[cfg(any(feature = "vnc", feature = "android_display"))]
+#[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
 impl DisplayScreen {
     /// The name this screen is written as on the command line, for error messages that have to
     /// quote back what the user typed (or what the compat default resolved to).
@@ -202,7 +202,7 @@ impl DisplayScreen {
 ///
 /// This is a debugging control, not a product setting (plan §4.6). What a panel shows the user is
 /// the negotiated *result*, read-only.
-#[cfg(any(feature = "vnc", feature = "android_display"))]
+#[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransportCap {
@@ -224,7 +224,7 @@ pub enum TransportCap {
     GpuHw,
 }
 
-#[cfg(any(feature = "vnc", feature = "android_display"))]
+#[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
 impl TransportCap {
     /// Whether this ceiling leaves the dmabuf import available at all.
     ///
@@ -334,6 +334,129 @@ impl VncConfig {
         !self.view_only
     }
 }
+
+/// Address a WebRTC endpoint listens on when the option does not say.
+#[cfg(feature = "webrtc")]
+pub const DEFAULT_WEBRTC_HOST: &str = "0.0.0.0";
+#[cfg(feature = "webrtc")]
+pub const DEFAULT_WEBRTC_PORT: u32 = 8080;
+
+/// Which codecs a WebRTC endpoint offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg(feature = "webrtc")]
+pub enum WebrtcCodec {
+    /// H.265 to viewers that can all decode it (Chrome 136+ and Safari 18+ with hardware decode),
+    /// H.264 otherwise.
+    #[default]
+    Auto,
+    /// H.264 only.
+    H264,
+}
+
+/// One WebRTC endpoint: where its viewer page and signalling listen, and which screen it serves.
+///
+/// The same binding shape as `VncConfig` -- `screen=`, `view-only=`, `transport-cap=` mean what
+/// they mean there -- because the two are the same kind of thing: an exporter for one screen, with
+/// that screen's own tablet and keyboard. A screen carries at most one of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[cfg(feature = "webrtc")]
+pub struct WebrtcConfig {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u32>,
+    /// Required as `?token=` by the signalling endpoints when set. The viewer page passes on the
+    /// one it was opened with.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// STUN servers for ICE, as `stun:host:port`. Empty (the default) offers host candidates only,
+    /// which is all a LAN needs.
+    #[serde(default)]
+    pub stun: Vec<String>,
+    #[serde(default)]
+    pub view_only: bool,
+    #[serde(default)]
+    pub screen: Option<DisplayScreen>,
+    /// Ceiling on this binding's transport. `gpu` is refused at validation: it forbids the
+    /// hardware encoder, and a WebRTC endpoint without one has nothing to send.
+    #[serde(default)]
+    pub transport_cap: TransportCap,
+    #[serde(default)]
+    pub codec: WebrtcCodec,
+    /// Encoder bitrate in kbit/s: fixed, and the ceiling a viewer's REMB can lower it from.
+    /// Unset derives it from the screen size (1080p: about 6200).
+    #[serde(default)]
+    pub bitrate: Option<u32>,
+    /// Follow the viewers' bandwidth estimate (REMB) down from `bitrate`. `false` holds the rate
+    /// fixed, for a LAN where the estimate can only be wrong.
+    #[serde(default = "default_webrtc_adapt")]
+    pub adapt: bool,
+}
+
+#[cfg(feature = "webrtc")]
+fn default_webrtc_adapt() -> bool {
+    true
+}
+
+#[cfg(feature = "webrtc")]
+impl WebrtcConfig {
+    /// `bitrate=` in bits per second.
+    pub fn bitrate_bps(&self) -> Option<u32> {
+        self.bitrate.map(|kbps| kbps.saturating_mul(1000))
+    }
+
+    /// Whether H.265 is offered next to H.264.
+    pub fn allow_h265(&self) -> bool {
+        self.codec == WebrtcCodec::Auto
+    }
+
+    pub fn effective_port(&self) -> u32 {
+        self.port.unwrap_or(DEFAULT_WEBRTC_PORT)
+    }
+
+    /// `host:port` for the listener.
+    pub fn addr(&self) -> String {
+        format!(
+            "{}:{}",
+            self.host.as_deref().unwrap_or(DEFAULT_WEBRTC_HOST),
+            self.effective_port()
+        )
+    }
+
+    /// See `VncConfig::wants_input_devices`.
+    pub fn wants_input_devices(&self) -> bool {
+        !self.view_only
+    }
+}
+
+/// Direct scanout owns the Android display for the lifetime of this VM.
+#[cfg(feature = "kms_display")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct KmsDisplayConfig {
+    pub card: PathBuf,
+    pub screen: DisplayScreen,
+    pub takeover: KmsTakeoverMode,
+    #[serde(default)]
+    pub planes: KmsPlanes,
+}
+
+#[cfg(feature = "kms_display")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsTakeoverMode {
+    /// crosvm stops Android and starts its own restoration sentinel (adb debugging).
+    Display,
+    /// The launcher has stopped Android and owns the restoration sentinel.
+    External,
+}
+
+#[cfg(feature = "kms_display")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsPlanes { #[default] Split, Single }
 
 /// One Android display service: the name crosvm registers with the service manager, and which
 /// screen's frames go into the Surface the app hands back through it.
@@ -564,6 +687,12 @@ pub fn parse_touch_device_option(s: &str) -> Result<TouchDeviceOption, String> {
 pub enum InputDeviceOption {
     Evdev {
         path: PathBuf,
+        /// Physical touch surface width in mm; must be paired with height-mm.
+        #[serde(rename = "width-mm")]
+        width_mm: Option<std::num::NonZeroU32>,
+        /// Physical touch surface height in mm; overrides missing/incorrect evdev resolution.
+        #[serde(rename = "height-mm")]
+        height_mm: Option<std::num::NonZeroU32>,
     },
     // `name` is here for a different reason than the touch devices' below, and the difference is
     // worth stating because it looks like the same field. A keyboard reports no coordinates, so it
@@ -623,13 +752,47 @@ pub enum InputDeviceOption {
     Switches {
         path: PathBuf,
     },
+    // A vibrator (EV_FF, FF_RUMBLE): it only listens, and what the guest sends it, the rumble
+    // magnitude as each effect starts and stops (defaults::new_vibrator_config), goes to `path`.
+    Vibrator {
+        path: PathBuf,
+        name: Option<String>,
+    },
+    // Without `contacts`, a one-finger trackpad with left and right buttons. With it, a trackpad
+    // as evdev describes a touchpad: INPUT_PROP_POINTER, one MT slot per finger (at most five),
+    // BTN_TOOL_FINGER.. for how many are down, no buttons -- a click is the guest's tap, the
+    // surface being a phone's screen that cannot be pressed -- ABS_MT_TOOL_TYPE for a palm and
+    // MSC_TIMESTAMP per frame. `res` is units per millimetre on both position axes (0 or omitted:
+    // unknown, which libinput answers by assuming a 69x50 mm pad). `touch-size` adds
+    // ABS_MT_TOUCH_MAJOR/MINOR (0..255, a fraction of the host panel's most): only for a host
+    // whose panel reports contact size, so a guest never mistakes "not measured" for zero.
+    // `haptics` declares the EV_FF waveforms of haptic feedback, which a guest driver written for
+    // it sends back and the device hands to `path` (defaults::TRACKPAD_HAPTIC_*).
+    #[serde(rename_all = "kebab-case")]
     Trackpad {
         path: PathBuf,
         width: Option<u32>,
         height: Option<u32>,
         name: Option<String>,
+        contacts: Option<u32>,
+        res: Option<u32>,
+        touch_size: Option<bool>,
+        haptics: Option<bool>,
     },
     MultiTouchTrackpad {
+        path: PathBuf,
+        width: Option<u32>,
+        height: Option<u32>,
+        name: Option<String>,
+    },
+    // A pen on one output, as evdev describes a pen tablet: INPUT_PROP_DIRECT, BTN_TOOL_PEN and
+    // BTN_TOOL_RUBBER for the end that is in range (the tip or the eraser), BTN_TOUCH for contact,
+    // BTN_STYLUS/BTN_STYLUS2 for the barrel buttons, ABS_X/ABS_Y, ABS_PRESSURE, ABS_DISTANCE above
+    // the surface and ABS_TILT_X/ABS_TILT_Y in degrees (resolution in units per radian, as evdev
+    // defines it for tilt). A position with a BTN_TOOL_* down and no BTN_TOUCH is hover. `name`
+    // for the same reason as the touch devices': its coordinates belong to one output.
+    // Omitted width/height give the normalized range, as MultiTouch's.
+    Stylus {
         path: PathBuf,
         width: Option<u32>,
         height: Option<u32>,
@@ -639,6 +802,22 @@ pub enum InputDeviceOption {
     Custom {
         path: PathBuf,
         config_path: PathBuf,
+    },
+    // Motion sensors: an accelerometer and a gyroscope in one device, as evdev describes them
+    // (INPUT_PROP_ACCELEROMETER, ABS_X/Y/Z and ABS_RX/RY/RZ, MSC_TIMESTAMP). With `host-sensors`
+    // crosvm feeds it from the host's own sensors (Android's, through the NDK), in the host
+    // device's natural frame, so the guest has them whether or not anything is showing it. Frames
+    // written to `path` override them while they keep coming, for a presenter that turns the
+    // guest's picture or wants the guest to see other values. Either source may be left out.
+    // `magnetometer` adds the magnetic field and the heading (defaults::MOTION_MAGN_FIRST_AXIS).
+    #[serde(rename_all = "kebab-case")]
+    Motion {
+        path: Option<PathBuf>,
+        #[serde(default)]
+        host_sensors: bool,
+        #[serde(default)]
+        magnetometer: bool,
+        name: Option<String>,
     },
 }
 
@@ -799,6 +978,33 @@ pub struct PreAllocConfig {
     /// `--gpu backend=virglrenderer,context-types=venus`.
     pub venus_host_mb: Option<u64>,
 
+    /// virtio-media HOST-allocated buffer pool size (MB): the region the media device
+    /// sub-allocates every host-owned V4L2 buffer from -- camera frames, decoded frames, encoded
+    /// bitstreams -- so the guest maps them pool-relative and the host fills them in place.
+    ///
+    /// Absent/0 => the device falls back to the upstream shape, a memfd per buffer mapped into a
+    /// 4 GiB PCI shared-memory BAR. That works under KVM and is what a media device does without
+    /// a pool; on Gunyah it does not, because the 64-bit MMIO window holds one such BAR and the
+    /// GPU already has it, so a media device there is refused at startup rather than started
+    /// without buffers. Its own MediaPool region + `media_host` DT node.
+    ///
+    /// No prealloc/step/max-grants keys: this pool is fully pre-shared. A growable one would need
+    /// runtime grants over `/dev/gunyah_share`, which the development device does not load, and it
+    /// would take a second growable pool's `pool_id` ordering with it. See `VPU_DESIGN.md` §2.2.
+    pub media_host_mb: Option<u64>,
+    /// virtio-media GUEST-allocated buffer pool size (MB): a SHARE-blessed region the guest
+    /// virtio-media driver owns and sub-allocates with drm_buddy, holding the buffers the guest
+    /// produces -- bitstreams to decode, raw frames to encode -- which it then hands the host as
+    /// USERPTR scatter-gather lists.
+    ///
+    /// Absent/0 => the guest driver allocates those buffers from ordinary guest memory instead
+    /// (`dma_alloc_pages`, landing in the restricted-dma-pool on a protected VM), which works and
+    /// is the only option under KVM. The pool exists so that on a protected VM the host can reach
+    /// them without a bounce. Unlike the host pools this is additive to `--mem`, like
+    /// `gpu-guest-mb`: it is the VM's memory, deliberately sized. Its own MediaPoolGuest region +
+    /// `media_guest` DT node. Fully pre-shared, for the same reasons as `media-host-mb`.
+    pub media_guest_mb: Option<u64>,
+
     /// Growable TEST pool: total window size (MB). Declared to the guest whole but backed only up
     /// to `test-pool-prealloc-mb`; the rest is granted at runtime as the guest asks, a
     /// `test-pool-step-mb` multiple at a time.
@@ -816,6 +1022,158 @@ pub struct PreAllocConfig {
     /// 1024 for the whole VM -- so this is not "how much to allocate at once", it is the smallest
     /// piece the guest can ever release. Small steps buy fine-grained release and spend quota.
     pub test_pool_step_mb: Option<u64>,
+}
+
+impl PreAllocConfig {
+    /// `later`'s keys over this one's: `--pre-alloc` given again (the app passes its pools, a VM's
+    /// own options add another) adds keys and overrides those it repeats.
+    pub fn merge(self, later: Self) -> Self {
+        PreAllocConfig {
+            gfx_host_mb: later.gfx_host_mb.or(self.gfx_host_mb),
+            gpu_guest_mb: later.gpu_guest_mb.or(self.gpu_guest_mb),
+            gpu_guest_prealloc_mb: later.gpu_guest_prealloc_mb.or(self.gpu_guest_prealloc_mb),
+            gpu_guest_step_mb: later.gpu_guest_step_mb.or(self.gpu_guest_step_mb),
+            gpu_guest_max_grants: later.gpu_guest_max_grants.or(self.gpu_guest_max_grants),
+            drm_host_mb: later.drm_host_mb.or(self.drm_host_mb),
+            venus_host_mb: later.venus_host_mb.or(self.venus_host_mb),
+            media_host_mb: later.media_host_mb.or(self.media_host_mb),
+            media_guest_mb: later.media_guest_mb.or(self.media_guest_mb),
+            test_pool_mb: later.test_pool_mb.or(self.test_pool_mb),
+            test_pool_prealloc_mb: later.test_pool_prealloc_mb.or(self.test_pool_prealloc_mb),
+            test_pool_step_mb: later.test_pool_step_mb.or(self.test_pool_step_mb),
+        }
+    }
+}
+
+/// What a `--virtio-media` device is. Defined next to the device, because the vhost-user media
+/// helper is told the same thing in its parameters.
+#[cfg(feature = "media")]
+pub use devices::virtio::media::MediaDeviceKind;
+#[cfg(feature = "media")]
+pub use devices::virtio::media::DecoderBackendKind;
+
+/// One `--virtio-media KEY=VALUE,...` device (`VPU_DESIGN.md` §3.5).
+///
+/// Every kind parses; which of them can be created, and whether in the VMM or in a helper, is
+/// [`MediaDeviceKind::support`]'s table, and a kind nothing implements fails at device creation
+/// with a "not implemented yet" error rather than silently making something else. Keys are
+/// `snake_case` on the command line, like `--virtio-snd`'s.
+#[cfg(feature = "media")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
+#[serde(deny_unknown_fields)]
+pub struct MediaDeviceConfig {
+    pub kind: MediaDeviceKind,
+    /// The V4L2 card name the guest sees (31 bytes at most; longer is truncated). Each kind has
+    /// a default.
+    #[serde(default)]
+    pub card: Option<String>,
+    /// Which host camera to expose (`kind=camera`).
+    #[serde(default)]
+    pub camera_id: Option<String>,
+    /// `main` or `aux` (`kind=camera`).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Offer the platform's software codecs as well as its hardware ones (`kind=decoder`,
+    /// `kind=encoder`; `VPU_DESIGN.md` §7.4). Off by default: a guest asking for a "hardware"
+    /// decoder should get one.
+    #[serde(default)]
+    pub allow_sw: bool,
+    /// What decodes (`kind=decoder`): `mediacodec`, the platform's codec service and the default;
+    /// a direct driver by name (`msm-vidc`: the host's msm_vidc V4L2 decoder, /dev/video32, writing
+    /// frames straight into the guest's `CAPTURE` buffers through udmabuf, MediaCodec where it
+    /// cannot); or `auto`, the direct driver the host has for the sessions that ask for decode
+    /// order and MediaCodec for the rest. Not the default: a direct driver's 10-bit stream comes
+    /// out as P010 and its buffers have to be the guest's own memory, which a guest has to know.
+    /// The same key encodes for `kind=encoder`: `msm-vidc` (/dev/video33) or `auto` is the host's
+    /// direct encoder for every session it takes and MediaCodec for the rest -- the guest sees no
+    /// difference there, so `auto` asks nothing of it.
+    #[serde(default)]
+    pub backend: Option<DecoderBackendKind>,
+    /// `vidc=true` is `backend=msm-vidc`, from before there was a choice of driver. `backend=`
+    /// wins where both are given.
+    #[serde(default)]
+    pub vidc: bool,
+    /// Run the device's backend in its own process under this host uid, the way `--virtio-snd`
+    /// does, because the host's camera and codec services decide from the real uid. Unset keeps
+    /// the device in the VMM's process. Only meaningful for `camera`, `decoder` and `encoder`.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// Group for that process. Defaults to `uid`.
+    #[serde(default)]
+    pub gid: Option<u32>,
+}
+
+#[cfg(feature = "media")]
+impl MediaDeviceConfig {
+    /// What decodes for this device: `backend=`, else what `vidc=` says, else MediaCodec.
+    pub fn decoder_backend(&self) -> DecoderBackendKind {
+        self.backend.unwrap_or(if self.vidc {
+            DecoderBackendKind::MsmVidc
+        } else {
+            DecoderBackendKind::Mediacodec
+        })
+    }
+}
+
+#[cfg(all(test, feature = "media"))]
+mod media_device_config_tests {
+    use super::*;
+
+    #[test]
+    fn decoder_backend_is_a_key_with_vidc_as_its_old_spelling() {
+        let backend = |text: &str| {
+            from_key_values::<MediaDeviceConfig>(text)
+                .unwrap()
+                .decoder_backend()
+        };
+        assert_eq!(backend("kind=decoder"), DecoderBackendKind::Mediacodec);
+        assert_eq!(backend("kind=decoder,backend=mediacodec"), DecoderBackendKind::Mediacodec);
+        assert_eq!(backend("kind=decoder,backend=auto"), DecoderBackendKind::Auto);
+        assert_eq!(backend("kind=decoder,backend=msm-vidc"), DecoderBackendKind::MsmVidc);
+        assert_eq!(backend("kind=decoder,backend=msm_vidc"), DecoderBackendKind::MsmVidc);
+        assert_eq!(backend("kind=decoder,vidc=true"), DecoderBackendKind::MsmVidc);
+        assert_eq!(backend("kind=decoder,vidc=true,backend=mediacodec"), DecoderBackendKind::Mediacodec);
+        assert!(from_key_values::<MediaDeviceConfig>("kind=decoder,backend=venus").is_err());
+        assert_eq!(backend("kind=encoder,backend=auto"), DecoderBackendKind::Auto);
+        assert_eq!(backend("kind=encoder,backend=msm-vidc"), DecoderBackendKind::MsmVidc);
+        assert_eq!(backend("kind=encoder"), DecoderBackendKind::Mediacodec);
+    }
+
+    #[test]
+    fn parses_every_kind_and_only_known_keys() {
+        let cfg: MediaDeviceConfig = from_key_values("kind=loopback,card=lb0").unwrap();
+        assert_eq!(cfg.kind, MediaDeviceKind::Loopback);
+        assert_eq!(cfg.card.as_deref(), Some("lb0"));
+        assert_eq!(cfg.uid, None);
+
+        let cfg: MediaDeviceConfig = from_key_values("kind=simple").unwrap();
+        assert_eq!(cfg.kind, MediaDeviceKind::Simple);
+
+        let cfg: MediaDeviceConfig =
+            from_key_values("kind=camera,camera_id=0,role=main,uid=10123,gid=10123").unwrap();
+        assert_eq!(cfg.kind, MediaDeviceKind::Camera);
+        assert_eq!(cfg.camera_id.as_deref(), Some("0"));
+        assert_eq!(cfg.role.as_deref(), Some("main"));
+        assert_eq!((cfg.uid, cfg.gid), (Some(10123), Some(10123)));
+
+        for kind in ["decoder", "encoder"] {
+            assert!(from_key_values::<MediaDeviceConfig>(&format!("kind={kind}")).is_ok());
+        }
+        let cfg: MediaDeviceConfig =
+            from_key_values("kind=decoder,allow_sw=true,uid=10123").unwrap();
+        assert_eq!(cfg.kind, MediaDeviceKind::Decoder);
+        assert!(cfg.allow_sw);
+        assert!(
+            !from_key_values::<MediaDeviceConfig>("kind=decoder")
+                .unwrap()
+                .allow_sw
+        );
+
+        // `kind` is required, and a key that is not one of ours is an error, not ignored.
+        assert!(from_key_values::<MediaDeviceConfig>("card=x").is_err());
+        assert!(from_key_values::<MediaDeviceConfig>("kind=webcam").is_err());
+        assert!(from_key_values::<MediaDeviceConfig>("kind=simple,pool=1").is_err());
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, FromKeyValues)]
@@ -1090,12 +1448,15 @@ pub struct Config {
     pub jail_config: Option<JailConfig>,
     #[cfg(windows)]
     pub kernel_log_file: Option<String>,
+    #[cfg(feature = "kms_display")]
+    pub kms_display: Option<KmsDisplayConfig>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub lock_guest_memory: bool,
     #[cfg(windows)]
     pub log_file: Option<String>,
     #[cfg(windows)]
     pub logs_directory: Option<String>,
+    pub mbi_spis: Option<u32>,
     #[cfg(all(feature = "media", feature = "video-decoder"))]
     pub media_decoder: Vec<VideoDeviceConfig>,
     pub memory: Option<u64>,
@@ -1211,6 +1572,27 @@ pub struct Config {
     pub virt_cpufreq: bool,
     pub virt_cpufreq_v2: bool,
     pub virtio_input: Vec<InputDeviceOption>,
+    #[cfg(feature = "media")]
+    pub virtio_media: Vec<MediaDeviceConfig>,
+    /// The virtio-console devices (`--serial hardware=virtio-console`) go on the virtio-mmio
+    /// transport, after the media devices (`--virtio-mmio-console`).
+    pub virtio_mmio_console: bool,
+    /// Block devices on the virtio-mmio transport (`--virtio-mmio-block`).
+    pub virtio_mmio_disks: Vec<DiskOption>,
+    /// The virtio-mmio devices interrupt on edge SPIs, not level SPIs (`--virtio-mmio-edge-irq`).
+    pub virtio_mmio_edge_irq: bool,
+    /// The GPU goes on virtio-mmio, after net, without a PCI shared-memory aperture.
+    pub virtio_mmio_gpu: bool,
+    /// The virtio input devices go on the virtio-mmio transport (`--virtio-mmio-input`).
+    pub virtio_mmio_input: bool,
+    /// The virtio media devices (`--virtio-media`) go on the virtio-mmio transport, after the sound
+    /// cards (`--virtio-mmio-media`).
+    pub virtio_mmio_media: bool,
+    /// The virtio net devices (`--net`) go on the virtio-mmio transport (`--virtio-mmio-net`).
+    pub virtio_mmio_net: bool,
+    /// The virtio sound devices (`--virtio-snd`) go on the virtio-mmio transport, after the GPU
+    /// (`--virtio-mmio-snd`).
+    pub virtio_mmio_snd: bool,
     #[cfg(feature = "audio")]
     #[serde(skip)]
     pub virtio_snds: Vec<SndParameters>,
@@ -1221,6 +1603,9 @@ pub struct Config {
     #[cfg(feature = "vtpm")]
     pub vtpm_proxy: bool,
     pub wayland_socket_paths: BTreeMap<String, PathBuf>,
+    /// WebRTC endpoints, one per screen they export. Empty is the normal case.
+    #[cfg(feature = "webrtc")]
+    pub webrtc_server: Vec<WebrtcConfig>,
     #[cfg(all(windows, feature = "gpu"))]
     pub window_procedure_thread_split_config: Option<WindowProcedureThreadSplitConfig>,
     pub x_display: Option<String>,
@@ -1234,6 +1619,8 @@ impl Default for Config {
             acpi_tables: Vec::new(),
             #[cfg(feature = "android_display")]
             android_display_service: Vec::new(),
+            #[cfg(feature = "kms_display")]
+            kms_display: None,
             android_fstab: None,
             async_executor: None,
             #[cfg(feature = "balloon")]
@@ -1349,6 +1736,7 @@ impl Default for Config {
             boost_uclamp: false,
             #[cfg(all(feature = "media", feature = "video-decoder"))]
             media_decoder: Default::default(),
+            mbi_spis: None,
             memory: None,
             memory_file: None,
             mmio_address_ranges: Vec::new(),
@@ -1440,6 +1828,8 @@ impl Default for Config {
             vhost_user_fs: Vec::new(),
             #[cfg(feature = "vnc")]
             vnc_server: Vec::new(),
+            #[cfg(feature = "webrtc")]
+            webrtc_server: Vec::new(),
             vsock: None,
             #[cfg(feature = "video-decoder")]
             video_dec: Vec::new(),
@@ -1452,6 +1842,16 @@ impl Default for Config {
             virt_cpufreq: false,
             virt_cpufreq_v2: false,
             virtio_input: Vec::new(),
+            virtio_mmio_console: false,
+            virtio_mmio_disks: Vec::new(),
+            virtio_mmio_edge_irq: false,
+            virtio_mmio_gpu: false,
+            virtio_mmio_input: false,
+            virtio_mmio_media: false,
+            virtio_mmio_net: false,
+            virtio_mmio_snd: false,
+            #[cfg(feature = "media")]
+            virtio_media: Vec::new(),
             #[cfg(feature = "audio")]
             virtio_snds: Vec::new(),
             #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -1478,6 +1878,28 @@ impl Config {
         self.vnc_server.iter().find(|v| v.screen == Some(screen))
     }
 
+    /// The WebRTC endpoint bound to `screen`. Same resolution caveat as `vnc_server_for`.
+    #[cfg(feature = "webrtc")]
+    pub fn webrtc_server_for(&self, screen: DisplayScreen) -> Option<&WebrtcConfig> {
+        self.webrtc_server.iter().find(|w| w.screen == Some(screen))
+    }
+
+    /// Whether the exporter bound to `screen` gets a tablet and keyboard of its own: `None` for a
+    /// screen with no exporter that has per-binding input (VNC or WebRTC), else the binding's
+    /// answer. One question for both, because device creation has to ask it before it knows which
+    /// sink will be built.
+    #[cfg(feature = "vnc")]
+    pub fn binding_wants_input(&self, screen: DisplayScreen) -> Option<bool> {
+        if let Some(vnc) = self.vnc_server_for(screen) {
+            return Some(vnc.wants_input_devices());
+        }
+        #[cfg(feature = "webrtc")]
+        if let Some(webrtc) = self.webrtc_server_for(screen) {
+            return Some(webrtc.wants_input_devices());
+        }
+        None
+    }
+
     /// The Android display service bound to `screen`, or `None` if that screen has no native
     /// exporter. Same resolution caveat as `vnc_server_for`.
     #[cfg(feature = "android_display")]
@@ -1498,7 +1920,7 @@ impl Config {
 /// line configured, and that is only settled once everything has been folded into the `Config`.
 /// The answer is written back into the entry, so no consumer downstream ever has to decide again
 /// what an unspecified screen meant -- and none of them can decide it differently.
-#[cfg(any(feature = "vnc", feature = "android_display"))]
+#[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
 fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
     // Which screens exist. `validate_gpu_config` has already run and given a GPU with no
     // `displays=` its one default display, so the presence of the device is the whole question.
@@ -1507,6 +1929,22 @@ fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
     #[cfg(not(feature = "gpu"))]
     let has_gpu_screen = false;
     let has_simplefb_screen = cfg.simplefb.is_some();
+    #[cfg(feature = "kms_display")]
+    if let Some(kms) = &cfg.kms_display {
+        if !cfg!(target_os = "android") {
+            return Err("kms-display takeover requires Android".into());
+        }
+        if kms.screen != DisplayScreen::Gpu0 || !has_gpu_screen {
+            return Err("kms-display requires screen=gpu-0 and --gpu".into());
+        }
+        if cfg.jail_config.is_some() {
+            return Err("kms-display requires --disable-sandbox".into());
+        }
+        if !kms.card.is_absolute() || !cfg.wayland_socket_paths.is_empty() {
+            return Err("kms-display requires an absolute card path and no Wayland exporter".into());
+        }
+    }
+
 
     let screen_exists = |screen: DisplayScreen| match screen {
         DisplayScreen::Gpu0 => has_gpu_screen,
@@ -1533,6 +1971,10 @@ fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
     for service in cfg.android_display_service.iter_mut() {
         let _ = service.screen.get_or_insert(default_screen);
     }
+    #[cfg(feature = "webrtc")]
+    for webrtc in cfg.webrtc_server.iter_mut() {
+        let _ = webrtc.screen.get_or_insert(default_screen);
+    }
 
     // A binding to a screen that does not exist. Rejecting is the point: the alternative is an
     // exporter that is configured, reports no error, and never shows anything -- which is how a
@@ -1547,6 +1989,32 @@ fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
                 screen.as_str(),
                 screen.source_option(),
             ));
+        }
+    }
+    #[cfg(feature = "webrtc")]
+    for webrtc in cfg.webrtc_server.iter() {
+        let screen = webrtc.screen.expect("resolved above");
+        if !screen_exists(screen) {
+            return Err(format!(
+                "`webrtc-server` is bound to screen `{}`, but no {} device is configured",
+                screen.as_str(),
+                screen.source_option(),
+            ));
+        }
+        if webrtc.transport_cap == TransportCap::Gpu {
+            return Err(
+                "`webrtc-server` cannot take `transport-cap=gpu`: that ceiling forbids the \
+                 hardware encoder, and WebRTC has nothing to send without it"
+                    .into(),
+            );
+        }
+        if let Some(kbps) = webrtc.bitrate {
+            if !(500..=100_000).contains(&kbps) {
+                return Err(format!(
+                    "`webrtc-server` bitrate={} is out of range; give kbit/s, 500 to 100000",
+                    kbps
+                ));
+            }
         }
     }
     #[cfg(feature = "android_display")]
@@ -1579,6 +2047,18 @@ fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
             if ports.contains(&port) {
                 return Err(format!(
                     "port {} is claimed by two `vnc-server` options; each needs its own",
+                    port
+                ));
+            }
+            ports.push(port);
+        }
+        #[cfg(feature = "webrtc")]
+        for webrtc in cfg.webrtc_server.iter() {
+            let port = webrtc.effective_port();
+            if ports.contains(&port) {
+                return Err(format!(
+                    "port {} is claimed twice (`webrtc-server` and another exporter); each needs \
+                     its own",
                     port
                 ));
             }
@@ -1619,6 +2099,14 @@ fn validate_display_exporters(cfg: &mut Config) -> Result<(), String> {
             .filter(|s| s.screen == Some(screen))
         {
             exporters.push(format!("`android-display-service` `{}`", service.name));
+        }
+        #[cfg(feature = "webrtc")]
+        for webrtc in cfg.webrtc_server.iter().filter(|w| w.screen == Some(screen)) {
+            exporters.push(format!("`webrtc-server` on port {}", webrtc.effective_port()));
+        }
+        #[cfg(feature = "kms_display")]
+        if cfg.kms_display.as_ref().map(|k| k.screen) == Some(screen) {
+            exporters.push("`kms-display`".into());
         }
         if exporters.len() > 1 {
             return Err(format!(
@@ -1847,7 +2335,7 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
 
     // After the display devices are all known: which screens exist is exactly the input this
     // needs, and it writes each exporter's resolved screen back into the config.
-    #[cfg(any(feature = "vnc", feature = "android_display"))]
+    #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     validate_display_exporters(cfg)?;
 
     // Validate platform specific things
@@ -1927,13 +2415,13 @@ mod tests {
 
     /// Same as `config_from_args` but keeps a validation failure instead of panicking on it, so a
     /// test can say which rule rejected the command line and not merely that something did.
-    #[cfg(any(feature = "vnc", feature = "android_display"))]
+    #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     fn config_from_args_result(args: &[&str]) -> std::result::Result<Config, String> {
         Config::try_from(crate::crosvm::cmdline::RunCommand::from_args(&[], args).unwrap())
     }
 
     /// A `--simplefb` that parses; the geometry is never used by these tests, only its presence.
-    #[cfg(any(feature = "vnc", feature = "android_display"))]
+    #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     const SIMPLEFB_ARG: &str = "width=1280,height=720";
 
     #[test]
@@ -2985,7 +3473,11 @@ mod tests {
                 path: PathBuf::from("/dev/single-touch-test"),
                 width: None,
                 height: None,
-                name: None
+                name: None,
+                contacts: None,
+                res: None,
+                touch_size: None,
+                haptics: None
             }
         );
     }
@@ -3068,8 +3560,40 @@ mod tests {
                 path: PathBuf::from("/dev/single-touch-test"),
                 width: Some(5678),
                 height: Some(9876),
-                name: None
+                name: None,
+                contacts: None,
+                res: None,
+                touch_size: None,
+                haptics: None
             }
+        );
+    }
+
+    #[test]
+    fn multi_finger_trackpad_options() {
+        let config: Config = crate::crosvm::cmdline::RunCommand::from_args(
+            &[],
+            &[
+                "--input",
+                "trackpad[path=/dev/tp,width=5480,height=5480,res=20,contacts=5,touch-size=true,haptics=true]",
+                "/dev/null",
+            ],
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        assert_eq!(
+            config.virtio_input,
+            vec![InputDeviceOption::Trackpad {
+                path: PathBuf::from("/dev/tp"),
+                width: Some(5480),
+                height: Some(5480),
+                name: None,
+                contacts: Some(5),
+                res: Some(20),
+                touch_size: Some(true),
+                haptics: Some(true)
+            }]
         );
     }
 

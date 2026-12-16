@@ -2,10 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod axis_scale;
 #[allow(dead_code)]
 mod defaults;
 mod evdev;
 mod event_source;
+mod motion;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -156,6 +158,10 @@ pub struct virtio_input_absinfo {
     max: Le32,
     fuzz: Le32,
     flat: Le32,
+    // Units per millimetre, per g or per degree per second, as evdev's resolution (virtio spec
+    // 5.8.4); 0 when unknown.
+    #[serde(default)]
+    res: Le32,
 }
 
 impl virtio_input_absinfo {
@@ -165,7 +171,13 @@ impl virtio_input_absinfo {
             max: Le32::from(max),
             fuzz: Le32::from(fuzz),
             flat: Le32::from(flat),
+            res: Le32::from(0),
         }
+    }
+
+    fn with_res(mut self, res: u32) -> virtio_input_absinfo {
+        self.res = Le32::from(res);
+        self
     }
 }
 
@@ -498,7 +510,11 @@ impl<T: EventSource> Worker<T> {
         };
 
         'wait: loop {
-            let wait_events = match wait_ctx.wait() {
+            let waited = match self.event_source.idle_timeout() {
+                Some(timeout) => wait_ctx.wait_timeout(timeout),
+                None => wait_ctx.wait(),
+            };
+            let wait_events = match waited {
                 Ok(wait_events) => wait_events,
                 Err(e) => {
                     error!("failed polling for events: {}", e);
@@ -545,6 +561,8 @@ impl<T: EventSource> Worker<T> {
                 }
             }
 
+            self.event_source.idle_report();
+            eventq_needs_interrupt |= self.send_events();
             if eventq_needs_interrupt {
                 self.event_queue.trigger_interrupt();
             }
@@ -689,14 +707,49 @@ where
 }
 
 /// Creates a new virtio input device from an event device node
-pub fn new_evdev<T>(source: T, virtio_features: u64) -> Result<Input<EvdevEventSource<T>>>
+pub fn new_evdev<T>(
+    source: T,
+    virtio_features: u64,
+    physical_size_mm: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
+) -> Result<Input<EvdevEventSource<T>>>
 where
     T: Read + Write + AsRawDescriptor + Send + 'static,
 {
+    let mut config = VirtioInputConfig::from_evdev(&source)?;
+    let mut scales = BTreeMap::new();
+    for code in [ABS_X, ABS_Y, ABS_MT_POSITION_X, ABS_MT_POSITION_Y] {
+        if let Some(info) = config.axis_info.get_mut(&code) {
+            if let Some(scale) = axis_scale::AxisScale::new(
+                u32::from(info.min) as i32, u32::from(info.max) as i32,
+            ) {
+                info.min = Le32::from(0);
+                info.max = Le32::from(axis_scale::AxisScale::MAX);
+                info.fuzz = Le32::from(scale.distance(info.fuzz.into()));
+                info.flat = Le32::from(scale.distance(info.flat.into()));
+                let resolution = u32::from(info.res);
+                if resolution != 0 {
+                    info.res = Le32::from(scale.distance(resolution).max(1));
+                }
+                scales.insert(code, scale);
+            }
+            if let Some((width, height)) = physical_size_mm {
+                let mm = if code == ABS_X || code == ABS_MT_POSITION_X {
+                    width
+                } else {
+                    height
+                };
+                let span = u32::from(info.max).saturating_sub(u32::from(info.min));
+                info.res = Le32::from(
+                    ((u64::from(span) + u64::from(mm.get()) / 2) / u64::from(mm.get()))
+                        .max(1) as u32,
+                );
+            }
+        }
+    }
     Ok(Input {
         worker_thread: None,
-        config: VirtioInputConfig::from_evdev(&source)?,
-        source: Some(EvdevEventSource::new(source)),
+        config,
+        source: Some(EvdevEventSource::new(source, scales)),
         virtio_features,
     })
 }
@@ -741,6 +794,27 @@ where
     })
 }
 
+/// Creates a new virtio pen device: tip and eraser in range or touching, barrel buttons, X and Y,
+/// pressure, distance and tilt.
+pub fn new_stylus<T>(
+    idx: u32,
+    source: T,
+    width: u32,
+    height: u32,
+    name: Option<&str>,
+    virtio_features: u64,
+) -> Result<Input<SocketEventSource<T>>>
+where
+    T: Read + Write + AsRawDescriptor + Send + 'static,
+{
+    Ok(Input {
+        worker_thread: None,
+        config: defaults::new_stylus_config(idx, width, height, name),
+        source: Some(SocketEventSource::new(source)),
+        virtio_features,
+    })
+}
+
 /// Creates a new virtio trackpad device which supports (single) touch, primary and secondary
 /// buttons as well as X and Y axis.
 pub fn new_trackpad<T>(
@@ -757,6 +831,35 @@ where
     Ok(Input {
         worker_thread: None,
         config: defaults::new_trackpad_config(idx, width, height, name),
+        source: Some(SocketEventSource::new(source)),
+        virtio_features,
+    })
+}
+
+/// Creates a new virtio multi-finger trackpad: one MT slot per finger, no buttons (the guest's taps
+/// click), positions in `res` units per millimetre, contact size when `touch_size`, haptic feedback
+/// back to the socket when `haptics` (defaults::TRACKPAD_HAPTIC_*).
+#[allow(clippy::too_many_arguments)]
+pub fn new_multi_finger_trackpad<T>(
+    idx: u32,
+    source: T,
+    width: u32,
+    height: u32,
+    res: u32,
+    contacts: u32,
+    touch_size: bool,
+    haptics: bool,
+    name: Option<&str>,
+    virtio_features: u64,
+) -> Result<Input<SocketEventSource<T>>>
+where
+    T: Read + Write + AsRawDescriptor + Send + 'static,
+{
+    Ok(Input {
+        worker_thread: None,
+        config: defaults::new_multi_finger_trackpad_config(
+            idx, width, height, res, contacts, touch_size, haptics, name,
+        ),
         source: Some(SocketEventSource::new(source)),
         virtio_features,
     })
@@ -858,6 +961,48 @@ where
     })
 }
 
+/// Creates a new virtio device for a vibrator (defaults::new_vibrator_config): what the guest sends
+/// it goes to `source`.
+pub fn new_vibrator<T>(
+    idx: u32,
+    source: T,
+    virtio_features: u64,
+    name: Option<&str>,
+) -> Result<Input<SocketEventSource<T>>>
+where
+    T: Read + Write + AsRawDescriptor + Send + 'static,
+{
+    Ok(Input {
+        worker_thread: None,
+        config: defaults::new_vibrator_config(idx, name),
+        source: Some(SocketEventSource::new(source)),
+        virtio_features,
+    })
+}
+
+/// Creates a new virtio device for motion sensors (an accelerometer and a gyroscope). `source`
+/// carries their events; spawn_motion_feeder() can feed it from the host's sensors and an outside
+/// writer.
+pub fn new_motion<T>(
+    idx: u32,
+    source: T,
+    virtio_features: u64,
+    name: Option<&str>,
+    magnetometer: bool,
+) -> Result<Input<SocketEventSource<T>>>
+where
+    T: Read + Write + AsRawDescriptor + Send + 'static,
+{
+    Ok(Input {
+        worker_thread: None,
+        config: defaults::new_motion_config(idx, name, magnetometer),
+        source: Some(SocketEventSource::new(source)),
+        virtio_features,
+    })
+}
+
+pub use motion::spawn_motion_feeder;
+
 /// Creates a new virtio device for rotary.
 pub fn new_rotary<T>(
     idx: u32,
@@ -925,12 +1070,30 @@ struct InputConfigFileAbsInfo {
     #[allow(dead_code)]
     axis: String,
     axis_code: u16,
-    min: u32,
-    max: u32,
+    // Signed, as evdev's: -2048 for an accelerometer's lower bound. The guest reads the config
+    // space as __le32 and takes it as signed, so the two's-complement form (4294965248) that a
+    // u32 field forced on earlier files still means the same.
+    min: i64,
+    max: i64,
     #[serde(default)]
     fuzz: u32,
     #[serde(default)]
     flat: u32,
+    // Units per millimetre (touch), per g (accelerometer) or per degree per second (gyroscope).
+    #[serde(default)]
+    res: u32,
+}
+
+// An axis bound as the config space holds it: a signed 32-bit value in two's complement.
+fn axis_bound(value: i64, config_path: &PathBuf) -> Result<u32> {
+    if value < i32::MIN as i64 || value > u32::MAX as i64 {
+        return Err(InputError::ParseEventConfigError(format!(
+            "The axis bound {} in {} does not fit in 32 bits",
+            value,
+            config_path.display()
+        )));
+    }
+    Ok(value as u32)
 }
 
 struct CustomInputConfig {
@@ -995,12 +1158,14 @@ fn parse_input_config_file(config_path: &PathBuf, device_idx: u32) -> Result<Cus
         .axis_info
         .iter()
         .map(|a| {
-            (
+            let min = axis_bound(a.min, config_path)?;
+            let max = axis_bound(a.max, config_path)?;
+            Ok((
                 a.axis_code,
-                virtio_input_absinfo::new(a.min, a.max, a.fuzz, a.flat),
-            )
+                virtio_input_absinfo::new(min, max, a.fuzz, a.flat).with_res(a.res),
+            ))
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let name = config_file
         .name
@@ -1289,6 +1454,32 @@ mod tests {
     }
 
     // Test the example custom touchscreen config file
+    // A motion sensor config: negative axis bounds and resolutions reach the config space as the
+    // guest reads them (two's complement, units per g and per degree per second).
+    #[test]
+    fn example_custom_motion_sensor_config_file_signed_axes_and_resolution() {
+        use linux_input_sys::constants::ABS_RZ;
+        use linux_input_sys::constants::ABS_X;
+        use linux_input_sys::constants::INPUT_PROP_ACCELEROMETER;
+
+        let temp_file = TempDir::new().unwrap();
+        let path = temp_file.path().join("test.json");
+        let test_json =
+            include_str!("../../../tests/data/input/example_custom_motion_sensor_config.json");
+        fs::write(&path, test_json).expect("Unable to write test file");
+
+        let config = parse_input_config_file(&path, 0).expect("Failed to parse JSON file");
+        assert_eq!(
+            config.axis_info.get(&ABS_X),
+            Some(&virtio_input_absinfo::new((-4096i32) as u32, 4096, 0, 0).with_res(256))
+        );
+        assert_eq!(
+            config.axis_info.get(&ABS_RZ),
+            Some(&virtio_input_absinfo::new((-32768i32) as u32, 32767, 0, 0).with_res(16))
+        );
+        assert_eq!(config.properties, virtio_input_bitmap::from_bits(&[INPUT_PROP_ACCELEROMETER]));
+    }
+
     // (tests/data/input/example_custom_multitouchscreen_config.json) provides the same
     // configuration as the default multi touch screen.
     #[test]

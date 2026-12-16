@@ -9,13 +9,25 @@ use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
+#[cfg(feature = "media")]
+use std::net::Shutdown;
 use std::ops::RangeInclusive;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
+#[cfg(feature = "media")]
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str;
+#[cfg(feature = "media")]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "media")]
+use std::sync::atomic::Ordering;
+#[cfg(feature = "media")]
+use std::sync::mpsc;
 use std::sync::Arc;
+#[cfg(feature = "media")]
+use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -37,6 +49,10 @@ use devices::virtio::block::DiskOption;
 use devices::virtio::device_constants::video::VideoBackendType;
 #[cfg(any(feature = "video-decoder", feature = "video-encoder"))]
 use devices::virtio::device_constants::video::VideoDeviceType;
+#[cfg(feature = "media")]
+use devices::virtio::media::MediaDeviceSupport;
+#[cfg(feature = "media")]
+use devices::virtio::media::MediaPool;
 use devices::virtio::ipc_memory_mapper::create_ipc_mapper;
 use devices::virtio::ipc_memory_mapper::CreateIpcMapperRet;
 use devices::virtio::memory_mapper::BasicMemoryMapper;
@@ -91,7 +107,14 @@ use resources::SystemAllocator;
 use sync::Mutex;
 use vm_control::api::VmMemoryClient;
 use vm_memory::GuestAddress;
+#[cfg(feature = "media")]
+use vm_memory::GuestMemory;
+#[cfg(feature = "media")]
 
+#[cfg(feature = "media")]
+use crate::crosvm::config::MediaDeviceConfig;
+#[cfg(feature = "media")]
+use crate::crosvm::config::MediaDeviceKind;
 use crate::crosvm::config::PmemOption;
 use crate::crosvm::config::VhostUserFrontendOption;
 use crate::crosvm::config::VhostUserFsOption;
@@ -552,12 +575,14 @@ pub fn create_virtio_snd_device(
     snd_params: SndParameters,
     snd_device_tube: Tube,
     worker_process_pids: &mut BTreeSet<Pid>,
+    helper_pid_labels: &mut BTreeMap<u32, String>,
 ) -> DeviceResult {
     if snd_params.uid.is_some() {
         return create_unprivileged_virtio_snd_device(
             protection_type,
             snd_params,
             worker_process_pids,
+            helper_pid_labels,
         );
     }
     let backend = snd_params.backend;
@@ -611,11 +636,15 @@ pub fn create_virtio_snd_device(
 ///
 /// The guest cannot tell this apart from the in-process device: vhost-user moves the virtqueue
 /// handling to the other side of a socket, but the device the guest enumerates is the same one.
-/// See `snd_helper` for why the backend cannot simply stay here.
+/// See `device_helper` for why the backend cannot simply stay here.
+///
+/// The child's pid is labelled the way the media helper's is, so a snd helper that dies is a
+/// logged crash rather than a stray child waved through (`logs/vpu_wp/M3.md` §9 item 3).
 fn create_unprivileged_virtio_snd_device(
     protection_type: ProtectionType,
     mut snd_params: SndParameters,
     worker_process_pids: &mut BTreeSet<Pid>,
+    helper_pid_labels: &mut BTreeMap<u32, String>,
 ) -> DeviceResult {
     // The backend process builds its own feature set out of nothing but these parameters, and the
     // frontend below can only mask against what the backend offers -- so the one thing the backend
@@ -623,10 +652,38 @@ fn create_unprivileged_virtio_snd_device(
     // carried across. Same rule `base_features` applies to every in-process device.
     snd_params.access_platform = protection_type != ProtectionType::Unprotected;
 
-    let (vmm_end, pid) = crate::crosvm::sys::linux::snd_helper::launch(snd_params)
-        .context("failed to launch the unprivileged snd backend")?;
-    // So that the child exiting is not reported as a device crashing.
+    let uid = snd_params
+        .uid
+        .ok_or_else(|| anyhow!("create_unprivileged_virtio_snd_device called without a uid"))?;
+    let gid = snd_params.gid.unwrap_or(uid);
+    let supp_gids = std::mem::take(&mut snd_params.supp_gids);
+    // Whatever the child does, it must not try to spawn a backend of its own.
+    snd_params.uid = None;
+    snd_params.gid = None;
+    let config =
+        serde_json::to_string(&snd_params).context("failed to serialise snd parameters")?;
+
+    let (vmm_end, pid) =
+        crate::crosvm::sys::linux::device_helper::launch("snd", config, uid, gid, supp_gids, None, None)
+            .context("failed to launch the unprivileged snd backend")?;
+    // So that the child exiting cleanly is not reported as a device crashing, and anything else
+    // is, under a name.
     worker_process_pids.insert(pid);
+    helper_pid_labels.insert(pid as u32, "snd helper".to_string());
+    // This child exec'd /proc/self/exe too, so `ps` calls it `exe`; the same line the media
+    // helper gets (D14).
+    info!(
+        "launched snd helper: pid {}, uid {}, gid {}, backend {}, card_index {}, log level {}",
+        pid,
+        uid,
+        gid,
+        // The `backend=` spelling the command line uses, not `Debug`'s `Sys(AAUDIO)`.
+        String::from(snd_params.backend),
+        snd_params.card_index,
+        // What the helper was actually started at. A `debug!` in a backend only reaches the log
+        // when this says so, and until D57 it always said `info` (VPU_DESIGN.md §6.2).
+        crate::crosvm::sys::linux::device_helper::vmm_log_filter(),
+    );
 
     let connection = vmm_end
         .try_into()
@@ -788,6 +845,73 @@ pub fn create_trackpad_device<T: IntoUnixStream>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn create_multi_finger_trackpad_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    trackpad_socket: T,
+    width: u32,
+    height: u32,
+    res: u32,
+    contacts: u32,
+    touch_size: bool,
+    haptics: bool,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let socket = trackpad_socket
+        .into_unix_stream()
+        .context("failed configuring virtio trackpad")?;
+
+    let dev = virtio::input::new_multi_finger_trackpad(
+        idx,
+        socket,
+        width,
+        height,
+        res,
+        contacts,
+        touch_size,
+        haptics,
+        name,
+        virtio::base_features(protection_type),
+    )
+    .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
+pub fn create_stylus_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    stylus_socket: T,
+    width: u32,
+    height: u32,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let socket = stylus_socket
+        .into_unix_stream()
+        .context("failed configuring virtio stylus")?;
+
+    let dev = virtio::input::new_stylus(
+        idx,
+        socket,
+        width,
+        height,
+        name,
+        virtio::base_features(protection_type),
+    )
+    .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
 pub fn create_multitouch_trackpad_device<T: IntoUnixStream>(
     protection_type: ProtectionType,
     jail_config: Option<&JailConfig>,
@@ -881,6 +1005,27 @@ pub fn create_switches_device<T: IntoUnixStream>(
     })
 }
 
+pub fn create_vibrator_device<T: IntoUnixStream>(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    vibrator_socket: T,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let socket = vibrator_socket
+        .into_unix_stream()
+        .context("failed configuring virtio vibrator")?;
+
+    let dev =
+        virtio::input::new_vibrator(idx, socket, virtio::base_features(protection_type), name)
+            .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
 pub fn create_rotary_device<T: IntoUnixStream>(
     protection_type: ProtectionType,
     jail_config: Option<&JailConfig>,
@@ -900,19 +1045,67 @@ pub fn create_rotary_device<T: IntoUnixStream>(
     })
 }
 
+/// Motion sensors (an accelerometer and a gyroscope, and with `magnetometer` the magnetic field and
+/// heading), fed by the host's sensors when `host_sensors` is set and by whatever writes to
+/// `socket` (which overrides them while it writes). The device reads one end of a socket pair;
+/// spawn_motion_feeder writes the other.
+pub fn create_motion_device(
+    protection_type: ProtectionType,
+    jail_config: Option<&JailConfig>,
+    socket: Option<&Path>,
+    host_sensors: bool,
+    magnetometer: bool,
+    name: Option<&str>,
+    idx: u32,
+) -> DeviceResult {
+    let external = socket
+        .map(|path| path.into_unix_stream())
+        .transpose()
+        .context("failed configuring virtio motion sensors")?;
+    let (device_end, feeder_end) =
+        UnixStream::pair().context("failed to create the motion sensors' feed")?;
+    virtio::input::spawn_motion_feeder(external, feeder_end, host_sensors, magnetometer)
+        .context("failed to start feeding the motion sensors")?;
+
+    let dev = virtio::input::new_motion(
+        idx,
+        device_end,
+        virtio::base_features(protection_type),
+        name,
+        magnetometer,
+    )
+    .context("failed to set up input device")?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        jail: simple_jail(jail_config, "input_device")?,
+    })
+}
+
 pub fn create_vinput_device(
     protection_type: ProtectionType,
     jail_config: Option<&JailConfig>,
     dev_path: &Path,
+    width_mm: Option<std::num::NonZeroU32>,
+    height_mm: Option<std::num::NonZeroU32>,
 ) -> DeviceResult {
+    let physical_size_mm = match (width_mm, height_mm) {
+        (Some(w), Some(h)) => Some((w, h)),
+        (None, None) => None,
+        _ => bail!("evdev width-mm and height-mm must be specified together"),
+    };
     let dev_file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(dev_path)
         .with_context(|| format!("failed to open vinput device {}", dev_path.display()))?;
 
-    let dev = virtio::input::new_evdev(dev_file, virtio::base_features(protection_type))
-        .context("failed to set up input device")?;
+    let dev = virtio::input::new_evdev(
+        dev_file,
+        virtio::base_features(protection_type),
+        physical_size_mm,
+    )
+    .context("failed to set up input device")?;
 
     Ok(VirtioDeviceStub {
         dev: Box::new(dev),
@@ -1250,14 +1443,454 @@ pub fn register_video_device(
     Ok(())
 }
 
+/// Create the `--virtio-media` device `config` describes, serving its `MMAP` buffers out of
+/// `pool` when the VM has a `media_host` pool and out of a PCI shared-memory BAR otherwise
+/// (`VPU_DESIGN.md` §3.2, §3.5).
+///
+/// With `uid=` the device runs in a helper process under that uid instead, the way `--virtio-snd`
+/// does (`VPU_DESIGN.md` §6); `mem` is then what the host-accessible windows are computed from,
+/// and the helper's pid is recorded so its exit is judged and logged as one of ours.
+///
+/// Which kinds exist and where is [`MediaDeviceKind::support`]'s table, and it is consulted
+/// before `uid=` decides where the device is built: a kind nothing implements is refused here,
+/// by name, so a command line written for a later milestone fails to start rather than starting
+/// a helper that refuses it on the far side of a socket (B4 §7.1, defect D15). `kind=camera`
+/// exists in the helper alone -- the camera service refuses uid 0 (design §7.1) -- and so do
+/// the two codec kinds (design §7.4), so without `uid=` they are refused here too.
 #[cfg(feature = "media")]
-pub fn create_simple_media_device(protection_type: ProtectionType) -> DeviceResult {
+pub fn create_virtio_media_device(
+    protection_type: ProtectionType,
+    config: &MediaDeviceConfig,
+    pool: Option<MediaPool>,
+    mem: &GuestMemory,
+    worker_process_pids: &mut BTreeSet<Pid>,
+    helper_pid_labels: &mut BTreeMap<u32, String>,
+) -> DeviceResult {
+    use devices::virtio::media::create_virtio_media_loopback_device;
     use devices::virtio::media::create_virtio_media_simple_capture_device;
 
+    // The kind before the uid. A kind nothing implements must be refused before anything is
+    // launched, or `uid=` sends it to a helper that refuses it by name on its own stderr while
+    // the error the VMM reports is `failed to get features: ... Connection reset by peer` (D15).
+    if config.kind.support() == MediaDeviceSupport::Unimplemented {
+        bail!("{}", config.kind.unimplemented_message());
+    }
+
+    if config.uid.is_some() {
+        return create_unprivileged_virtio_media_device(
+            protection_type,
+            config,
+            pool,
+            mem,
+            worker_process_pids,
+            helper_pid_labels,
+        );
+    }
+
     let features = virtio::base_features(protection_type);
-    let dev = create_virtio_media_simple_capture_device(features);
+    let dev = match config.kind {
+        MediaDeviceKind::Simple => create_virtio_media_simple_capture_device(features, pool),
+        MediaDeviceKind::Loopback => create_virtio_media_loopback_device(
+            features,
+            config.card.as_deref().unwrap_or("droidvm loopback"),
+            pool,
+        ),
+        // `HelperOnly`, and this call has no uid.
+        MediaDeviceKind::Camera => {
+            bail!(
+                "--virtio-media kind=camera needs uid=<app uid>: the camera device runs in a \
+                 helper process under the app's uid, because cameraserver resolves the caller \
+                 from the real uid and refuses root (VPU_DESIGN.md §7.1)"
+            )
+        }
+        MediaDeviceKind::Decoder => {
+            bail!(
+                "--virtio-media kind=decoder needs uid=<app uid>: the decoder device runs in a \
+                 helper process under the app's uid, because the codec services resolve the \
+                 caller from the real uid and every codec device keeps to the one process model \
+                 (VPU_DESIGN.md §7.4)"
+            )
+        }
+        MediaDeviceKind::Encoder => {
+            bail!(
+                "--virtio-media kind=encoder needs uid=<app uid>: the encoder device runs in a \
+                 helper process under the app's uid, because the codec services resolve the \
+                 caller from the real uid and every codec device keeps to the one process model \
+                 (VPU_DESIGN.md §7.4)"
+            )
+        }
+    };
 
     Ok(VirtioDeviceStub { dev, jail: None })
+}
+
+/// Builds a virtio-media device whose backend runs as `config.uid` in a child process
+/// (`crosvm device media`, `VPU_DESIGN.md` §6).
+///
+/// The guest cannot tell this apart from the in-process device: vhost-user moves the virtqueue
+/// handling to the other side of a socket, but the device the guest enumerates is the same one.
+/// The helper is pool-mode only -- the frontend forwards a shared-memory BAR to the GPU alone, so
+/// there is no `Bar` shape out of process -- which is why a VM without a `media_host` pool is
+/// refused here rather than given a device with no usable buffers (design §6.2, §3.3).
+///
+/// The helper's `GuestMemory` has no purposes and is never marked protected, so it is told, from
+/// this VMM's memory, which guest-physical windows the host may touch; everything it maps for a
+/// guest scatter-gather list is checked against them first (`HostAccessPolicy::Windows`).
+///
+/// The helper maps the pool but never allocates from it: the offset space stays with the VMM's
+/// one allocator (a private allocator per helper is D49's aliasing; a static slice per helper
+/// was F12's fix and starved a 4K decode), and the helper reserves and releases offsets over a
+/// `Tube` whose child end travels as `--pool-fd`. The VMM's end goes to a `media pool <card>`
+/// thread holding that helper's lease ([`MediaPool::spawn_server`]): when the helper exits or
+/// dies, the tube's EOF ends the thread and the lease's drop sweeps every reservation the
+/// helper still held back into the pool.
+#[cfg(feature = "media")]
+fn create_unprivileged_virtio_media_device(
+    protection_type: ProtectionType,
+    config: &MediaDeviceConfig,
+    pool: Option<MediaPool>,
+    mem: &GuestMemory,
+    worker_process_pids: &mut BTreeSet<Pid>,
+    helper_pid_labels: &mut BTreeMap<u32, String>,
+) -> DeviceResult {
+    use devices::virtio::media::guest_buf::host_accessible_windows;
+    use devices::virtio::vhost::user::MediaBackendParams;
+
+    let uid = config
+        .uid
+        .ok_or_else(|| anyhow!("create_unprivileged_virtio_media_device called without a uid"))?;
+    let gid = config.gid.unwrap_or(uid);
+    let pool = pool.ok_or_else(|| {
+        anyhow!(
+            "--virtio-media kind={},uid={} runs the device in a helper process, which serves \
+             MMAP buffers from the media_host pool only, and this VM has no such pool: add \
+             --pre-alloc media-host-mb=<MiB> (VPU_DESIGN.md §6.2)",
+            config.kind.as_str(),
+            uid
+        )
+    })?;
+    let (pool_gpa, _) = pool.guest_range();
+
+    // The helper builds its own feature set out of nothing but these parameters, and the frontend
+    // below can only mask against what the backend offers -- so the one thing the helper cannot
+    // work out for itself, that this VM's memory is not the host's to address, is carried across.
+    // Same rule `base_features` applies to every in-process device, and the same one the snd
+    // helper is told.
+    let params = MediaBackendParams {
+        kind: config.kind,
+        card: config.card.clone(),
+        camera_id: config.camera_id.clone(),
+        role: config.role.clone(),
+        allow_sw: config.allow_sw,
+        decoder_backend: config.decoder_backend(),
+        pool_gpa,
+        access_windows: host_accessible_windows(mem, protection_type.isolates_memory())
+            .into_iter()
+            .map(|window| (window.start, window.end - window.start + 1))
+            .collect(),
+        access_platform: protection_type != ProtectionType::Unprotected,
+    };
+    let config_json =
+        serde_json::to_string(&params).context("failed to serialise media parameters")?;
+
+    // The helper's line to the VMM's pool allocator. The child end travels by number as
+    // `--pool-fd` (CLOEXEC cleared in `launch`, exactly like the vhost-user socket) and is
+    // dropped here once the child holds it, so the child dying leaves no copy behind and the
+    // server thread's recv sees a clean EOF.
+    let (pool_server_end, pool_helper_end) =
+        base::Tube::pair().context("failed to create the media pool tube pair")?;
+    let pool_helper_fd = pool_helper_end.as_raw_descriptor();
+
+    // No supplementary groups -- crosvm's own groups are root's -- except the one a decoder that
+    // may talk to the SoC's codec driver itself (`backend=` a direct driver, or `auto`) needs: the
+    // V4L2 codec nodes are `system:camera 0660` (msm_vidc's /dev/video32).
+    // That decoder hands the driver guest buffers as udmabufs, one entry per scattered guest
+    // page run: a 4K P010 frame in 16 KiB guest pages is ~1700 entries, past the module's default
+    // `list_limit` of 1024, which only root may raise -- so it is raised here, best effort.
+    // The node itself is root's (`crw------- root root` on Android): the helper, an app uid, could
+    // not open it and every guest buffer reached the driver without a dma-buf. It is opened here,
+    // before the privileges go, and handed down by number (`--udmabuf-fd`); without it (no udmabuf
+    // driver) the helper still tries the path itself and says why it gets nothing.
+    // And the dma-bufs have to be ones the codec driver takes as the host's own
+    // (`enable_udmabuf_msm_prime`), which only root may switch on.
+    // An encoder that may be direct needs only the group (msm_vidc's /dev/video33): it copies
+    // frames into dma-heap buffers of its own, no guest memory reaches the driver.
+    let direct = config.decoder_backend().may_be_direct() && config.kind == MediaDeviceKind::Decoder;
+    let direct_encoder =
+        config.decoder_backend().may_be_direct() && config.kind == MediaDeviceKind::Encoder;
+    let supp_gids = if direct {
+        raise_udmabuf_list_limit(16384);
+        enable_udmabuf_msm_prime();
+        vec![AID_CAMERA]
+    } else if direct_encoder {
+        vec![AID_CAMERA]
+    } else {
+        Vec::new()
+    };
+    let udmabuf = if direct {
+        match std::fs::OpenOptions::new().read(true).write(true).open("/dev/udmabuf") {
+            Ok(file) => Some(file),
+            Err(e) => {
+                warn!("media helper: cannot open /dev/udmabuf for it: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (vmm_end, pid) = crate::crosvm::sys::linux::device_helper::launch(
+        "media",
+        config_json,
+        uid,
+        gid,
+        supp_gids,
+        Some(pool_helper_fd),
+        udmabuf.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+    )
+    .context("failed to launch the unprivileged media backend")?;
+    drop(pool_helper_end);
+    drop(udmabuf);
+    // The child exists from here on, so it is recorded and labelled BEFORE anything below can
+    // fail out of this function (R8-10): a clean exit is then never reported as a device
+    // crashing, anything else is reported under a name, and a failed server-thread spawn
+    // cannot leave an unlabelled orphan no reaper knows.
+    worker_process_pids.insert(pid);
+    helper_pid_labels.insert(pid as u32, "media helper".to_string());
+    // The card name the pool's log lines and server thread start under: `card=` when given,
+    // else the kind's name. The helper's Hello then replaces it with the default card string
+    // the device actually serves (`droidvm decoder`, `camera <id>`, ...), so the VMM's pool
+    // lines end up naming what the guest's `v4l2-ctl --info` shows; this launch's log line
+    // below keeps kind + card for the mapping between the two spellings.
+    let pool_card = config
+        .card
+        .clone()
+        .unwrap_or_else(|| config.kind.as_str().to_string());
+    pool.spawn_server(&pool_card, pool_server_end)
+        .context("failed to start the media pool server thread")?;
+    // The child exec'd /proc/self/exe, so its `comm` is `exe` and no `ps` will ever show what it
+    // is: this line is the only place a running helper is named (B4 §5.1, defect D14). Find it
+    // later by cmdline, not by name -- `deploy/vpu/README.md` has the one-liner.
+    info!(
+        "launched media helper: pid {}, uid {}, gid {}, kind {}, card {}, pool_gpa {:#x}, pool \
+         served by the VMM over fd {}, {} access window(s), log level {}",
+        pid,
+        uid,
+        gid,
+        config.kind.as_str(),
+        config.card.as_deref().unwrap_or("<default>"),
+        pool_gpa,
+        pool_helper_fd,
+        params.access_windows.len(),
+        // What the helper was actually started at. A `debug!` in a backend only reaches the log
+        // when this says so, and until D57 it always said `info` (VPU_DESIGN.md §6.2).
+        crate::crosvm::sys::linux::device_helper::vmm_log_filter(),
+    );
+
+    // `VhostUserFrontend::new` below is the vhost-user handshake: `set_owner`, `get_features`,
+    // `get_protocol_features`, each a blocking read on this socket with no timeout of its own, and
+    // the helper answers only once it has built its device -- for `kind=camera`, after a round of
+    // binder work (`review-m4` R4). A helper that never answers would hold the VM in device
+    // creation for good, so the wait is bounded; a helper that has already given up is named,
+    // because the child reaper that would otherwise report it is not running yet.
+    let watchdog = HandshakeWatchdog::arm(&vmm_end, pid)?;
+
+    let connection = vmm_end
+        .try_into()
+        .context("failed to create a vhost-user connection to the media backend")?;
+
+    let result = VhostUserFrontend::new(
+        virtio::DeviceType::Media,
+        virtio::base_features(protection_type),
+        connection,
+        None,
+        None,
+    );
+    if watchdog.finish() {
+        // The socket has been shut down; this connection is finished whatever `new` returned.
+        bail!("{}", media_handshake_failure(pid, true));
+    }
+    let dev = result.with_context(|| media_handshake_failure(pid, false))?;
+
+    Ok(VirtioDeviceStub {
+        dev: Box::new(dev),
+        // No sandbox here: virtqueue handling happens in the backend process.
+        jail: None,
+    })
+}
+
+/// Android's `camera` group (`AID_CAMERA`), which owns the video codec nodes.
+const AID_CAMERA: u32 = 1006;
+
+/// Raise the udmabuf module's per-buffer entry limit to at least `wanted`, if it is lower and
+/// this process may write it. A failure is logged and otherwise ignored: buffers with fewer
+/// entries still work, and the decoder falls back to MediaCodec for one it cannot import.
+fn raise_udmabuf_list_limit(wanted: u32) {
+    const PATH: &str = "/sys/module/udmabuf/parameters/list_limit";
+    let current = std::fs::read_to_string(PATH)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    if current.is_some_and(|limit| limit >= wanted) {
+        return;
+    }
+    match std::fs::write(PATH, wanted.to_string()) {
+        Ok(()) => info!("udmabuf list_limit {:?} -> {}", current, wanted),
+        Err(e) => warn!("cannot raise udmabuf list_limit ({:?}) to {}: {}", current, wanted, e),
+    }
+}
+
+/// Qualcomm's msm_vidc takes only dma-bufs the vendor mem_buf layer knows. Any other one it
+/// calls secure and refuses ("secure buffer mapping to non-secure region 8 not allowed", QBUF
+/// EINVAL), and the instance goes into its error state, keeping the guest buffers already queued
+/// for good (no REQBUFS(0) after that: EBUSY): a direct decoder got no frame, and the guest
+/// pages those udmabufs pinned outlived the VM (SM8850, 11-13 to 11-15). DroidVM's udmabuf module
+/// (gunyah_host_mod/udmabuf) exports through mem_buf, as the host's own buffers, while its
+/// `msm_prime` switch is on; it is read at each create, so it is turned on here, before the guest
+/// allocates anything -- as the KMS display does for msm_drm (`gpu_display_kms.rs` `MsmPrime`).
+/// It stays on: later udmabufs of every VM are mem_buf ones, which KGSL takes as it took them
+/// before (its access check passes a host-only buffer). A KMS display that ends puts back what it
+/// found, which may switch it off under a running direct decoder; its next sessions then fail as
+/// before this switch existed. Without the switch (an older module, a host with no mem_buf) the
+/// guest buffers stay plain and a Qualcomm direct driver refuses them.
+fn enable_udmabuf_msm_prime() {
+    let path = std::fs::read_dir("/sys/module").ok().and_then(|dir| {
+        dir.flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("udmabuf_gki_"))
+            .map(|e| e.path().join("parameters/msm_prime"))
+            .find(|p| p.exists())
+    });
+    let Some(path) = path else {
+        warn!("udmabuf msm_prime unavailable: a Qualcomm direct decoder will refuse guest buffers");
+        return;
+    };
+    let previous = std::fs::read_to_string(&path).unwrap_or_default();
+    if matches!(previous.trim(), "Y" | "1") {
+        return;
+    }
+    match std::fs::write(&path, "1") {
+        Ok(()) => info!("{} enabled (was {}), for a direct decoder", path.display(), previous.trim()),
+        Err(e) => warn!("cannot enable {}: {}", path.display(), e),
+    }
+}
+
+/// How long the VMM waits for a media helper to answer the vhost-user handshake.
+#[cfg(feature = "media")]
+const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounds one vhost-user handshake with a helper process.
+///
+/// **Why a watchdog and not `SO_RCVTIMEO`.** The socket does support a receive timeout, but
+/// `vmm_vhost` maps the `EAGAIN` it raises to `Error::SocketRetry`
+/// (`third_party/vmm_vhost/src/lib.rs:204-206`), which `Connection::recv_into_bufs_all` retries in
+/// a loop (`third_party/vmm_vhost/src/connection.rs:135-138`): a read timeout would spin, not
+/// fail. What does end a blocked `recvmsg` is a shutdown of the socket -- it then returns 0 bytes,
+/// which `recv_into_bufs` turns into `Error::Disconnect` -- so the watchdog holds a dup of the
+/// VMM's end and shuts it down for reading when it gives up. The dup is a second handle on the
+/// same socket, so the shutdown reaches the socket the frontend is reading; closing the dup (when
+/// the thread ends) shuts nothing down.
+#[cfg(feature = "media")]
+struct HandshakeWatchdog {
+    /// Set by whichever of the two finishes first. The loser leaves the socket alone, so a
+    /// handshake that completes in the same instant the watchdog expires is not cut off after the
+    /// fact -- and the winner is what [`HandshakeWatchdog::finish`] reports.
+    over: Arc<AtomicBool>,
+    /// Dropping it wakes the thread at once, so a handshake that answered does not wait out the
+    /// timeout.
+    done: mpsc::Sender<()>,
+    thread: thread::JoinHandle<()>,
+}
+
+#[cfg(feature = "media")]
+impl HandshakeWatchdog {
+    fn arm(vmm_end: &UnixStream, pid: Pid) -> Result<Self> {
+        let socket = vmm_end
+            .try_clone()
+            .context("failed to duplicate the media helper's socket")?;
+        let over = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&over);
+        let (done, wait) = mpsc::channel::<()>();
+        let thread = thread::Builder::new()
+            .name("media_handshake".to_string())
+            .spawn(move || {
+                if !matches!(
+                    wait.recv_timeout(MEDIA_HANDSHAKE_TIMEOUT),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return;
+                }
+                if flag
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    warn!(
+                        "the media helper (pid {}) has not answered the vhost-user handshake in \
+                         {} s; giving up on it",
+                        pid,
+                        MEDIA_HANDSHAKE_TIMEOUT.as_secs()
+                    );
+                    let _ = socket.shutdown(Shutdown::Read);
+                }
+            })
+            .context("failed to start the media helper's handshake watchdog")?;
+        Ok(Self { over, done, thread })
+    }
+
+    /// Claim the outcome and join the thread. `true` means the watchdog got there first, i.e. the
+    /// socket was shut down and the handshake is over whatever it returned.
+    fn finish(self) -> bool {
+        let timed_out = self
+            .over
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err();
+        drop(self.done);
+        let _ = self.thread.join();
+        timed_out
+    }
+}
+
+/// The error for a media helper whose handshake did not happen, with `waitpid(pid, WNOHANG)`
+/// asked what became of the helper itself.
+///
+/// A helper that refused its parameters -- an unknown `camera_id`, a uid that can see no camera,
+/// no NDK, a kind it does not implement -- has already exited by the time the VMM's read fails,
+/// and the VMM's own error is then `Connection reset by peer` with nothing to say who reset it
+/// (B4 §7.1, defect D15). Its exit status is that missing sentence, and nothing else will ever
+/// report it: the child reaper does not run until the VM is built.
+#[cfg(feature = "media")]
+fn media_handshake_failure(pid: Pid, timed_out: bool) -> String {
+    if let Some(how) = media_helper_end(pid) {
+        return format!(
+            "the media helper (pid {pid}) {how} before the handshake -- read its stderr \
+             (the VM log)"
+        );
+    }
+    if timed_out {
+        return format!(
+            "the media helper (pid {pid}) did not answer the vhost-user handshake within {} s",
+            MEDIA_HANDSHAKE_TIMEOUT.as_secs()
+        );
+    }
+    format!(
+        "failed to set up the vhost-user frontend for media: the helper (pid {pid}) is still \
+         running -- read its stderr (the VM log)"
+    )
+}
+
+/// How a helper ended, or `None` if it is still running.
+#[cfg(feature = "media")]
+fn media_helper_end(pid: Pid) -> Option<String> {
+    match base::linux::wait_for_pid(pid, libc::WNOHANG) {
+        // Still running: slow, or wedged, but not the one that gave up.
+        Ok((None, _)) => None,
+        Ok((Some(_), status)) => Some(match (status.code(), status.signal()) {
+            (Some(code), _) => format!("exited with status {code}"),
+            (_, Some(signal)) => format!("was killed by signal {signal}"),
+            _ => format!("ended ({status})"),
+        }),
+        Err(e) => {
+            warn!("cannot ask what the media helper (pid {}) did: {}", pid, e);
+            None
+        }
+    }
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -1294,7 +1927,9 @@ pub fn create_virtio_media_adapter(
     };
 
     let features = virtio::base_features(protection_type);
-    let dev = create_virtio_media_decoder_adapter_device(features, tube, backend)?;
+    // The decoder adapter keeps the upstream shared-memory BAR shape; its backends are not
+    // built for Android, where the pool matters.
+    let dev = create_virtio_media_decoder_adapter_device(features, tube, backend, None)?;
 
     Ok(VirtioDeviceStub { dev, jail })
 }

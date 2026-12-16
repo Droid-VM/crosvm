@@ -139,6 +139,7 @@ pub enum CrosvmDeviceId {
     UserspaceIrqChip = 16,
     VmWatchdog = 17,
     Pflash = 18,
+    VirtioMmio = 19,
     AcAdapter = 20,
     VirtualPmc = 21,
     VirtCpufreq = 22,
@@ -146,6 +147,7 @@ pub enum CrosvmDeviceId {
     Pl061 = 24,
     SbsaUart = 25,
     PmReset = 26,
+    MbiFrame = 27,
 }
 
 impl TryFrom<u16> for CrosvmDeviceId {
@@ -171,11 +173,13 @@ impl TryFrom<u16> for CrosvmDeviceId {
             16 => Ok(CrosvmDeviceId::UserspaceIrqChip),
             17 => Ok(CrosvmDeviceId::VmWatchdog),
             18 => Ok(CrosvmDeviceId::Pflash),
+            19 => Ok(CrosvmDeviceId::VirtioMmio),
             20 => Ok(CrosvmDeviceId::AcAdapter),
             21 => Ok(CrosvmDeviceId::VirtualPmc),
             24 => Ok(CrosvmDeviceId::Pl061),
             25 => Ok(CrosvmDeviceId::SbsaUart),
             26 => Ok(CrosvmDeviceId::PmReset),
+            27 => Ok(CrosvmDeviceId::MbiFrame),
             _ => Err(base::Error::new(EINVAL)),
         }
     }

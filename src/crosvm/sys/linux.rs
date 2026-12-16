@@ -6,6 +6,7 @@
 mod android;
 pub mod cmdline;
 pub mod config;
+pub(crate) mod device_helper;
 mod device_helpers;
 pub(crate) mod ext2;
 #[cfg(feature = "gpu")]
@@ -18,8 +19,9 @@ pub(crate) mod pci_hotplug_helpers;
 pub(crate) mod pci_hotplug_manager;
 #[cfg(feature = "vnc")]
 mod simplefb_display;
+#[cfg(all(feature = "kms_display", target_os = "android"))]
+pub(crate) mod kms_takeover;
 #[cfg(feature = "audio")]
-pub(crate) mod snd_helper;
 mod vcpu;
 
 #[cfg(all(feature = "pvclock", target_arch = "aarch64"))]
@@ -96,6 +98,8 @@ use devices::virtio::device_constants::video::VideoDeviceType;
 // there, since that is the build where the simplefb bridge is the only display.
 #[cfg(any(feature = "gpu", feature = "vnc"))]
 use devices::virtio::gpu::EventDevice;
+#[cfg(feature = "media")]
+use devices::virtio::media::MediaPool;
 #[cfg(target_arch = "x86_64")]
 use devices::virtio::memory_mapper::MemoryMapper;
 use devices::virtio::memory_mapper::MemoryMapperTrait;
@@ -103,6 +107,7 @@ use devices::virtio::vhost::user::VhostUserConnectionTrait;
 use devices::virtio::vhost::user::VhostUserListener;
 #[cfg(feature = "balloon")]
 use devices::virtio::BalloonFeatures;
+use devices::virtio::DeviceType;
 #[cfg(feature = "pci-hotplug")]
 use devices::virtio::NetParameters;
 #[cfg(feature = "pci-hotplug")]
@@ -148,6 +153,7 @@ use devices::PvPanicPciDevice;
 #[cfg(feature = "pci-hotplug")]
 use devices::ResourceCarrier;
 use devices::StubPciDevice;
+use devices::VirtioMmioDevice;
 use devices::VirtioPciDevice;
 #[cfg(feature = "usb")]
 use devices::XhciController;
@@ -193,6 +199,8 @@ use vm_control::api::VmMemoryClient;
 use vm_control::*;
 use vm_memory::FileBackedMappingParameters;
 use vm_memory::GuestAddress;
+#[cfg(feature = "media")]
+use vm_memory::MediaPoolHandle;
 use vm_memory::GuestMemory;
 use vm_memory::MemoryPolicy;
 use vm_memory::MemoryRegionOptions;
@@ -200,7 +208,7 @@ use vm_memory::MemoryRegionOptions;
 use x86_64::X8664arch as Arch;
 
 use crate::crosvm::config::Config;
-#[cfg(any(feature = "vnc", feature = "android_display"))]
+#[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
 use crate::crosvm::config::DisplayScreen;
 #[cfg(feature = "vnc")]
 use crate::crosvm::config::DEFAULT_VNC_HOST;
@@ -209,6 +217,10 @@ use crate::crosvm::config::DEFAULT_VNC_PORT;
 use crate::crosvm::config::Executable;
 use crate::crosvm::config::HypervisorKind;
 use crate::crosvm::config::InputDeviceOption;
+#[cfg(feature = "media")]
+use crate::crosvm::config::MediaDeviceConfig;
+#[cfg(feature = "media")]
+use crate::crosvm::config::MediaDeviceKind;
 use crate::crosvm::config::IrqChipKind;
 use crate::crosvm::config::DEFAULT_TOUCH_DEVICE_HEIGHT;
 use crate::crosvm::config::DEFAULT_TOUCH_DEVICE_WIDTH;
@@ -306,12 +318,12 @@ fn create_vnc_binding_input(
     screen: DisplayScreen,
     devs: &mut Vec<VirtioDeviceStub>,
 ) -> DeviceResult<VncBindingInput> {
-    let Some(vnc_cfg) = cfg.vnc_server_for(screen) else {
+    let Some(wants_input) = cfg.binding_wants_input(screen) else {
         return Ok(VncBindingInput::default());
     };
-    if !vnc_cfg.wants_input_devices() {
+    if !wants_input {
         info!(
-            "vnc: screen {} is view-only; no tablet or keyboard, RFB input dropped",
+            "vnc/webrtc: screen {} is view-only; no tablet or keyboard, remote input dropped",
             screen.as_str()
         );
         return Ok(VncBindingInput::default());
@@ -494,6 +506,7 @@ fn create_virtio_devices(
     #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] vm_evt_wrtube: &SendTube,
     #[cfg(feature = "balloon")] balloon_inflate_tube: Option<Tube>,
     worker_process_pids: &mut BTreeSet<Pid>,
+    helper_pid_labels: &mut BTreeMap<u32, String>,
     #[cfg(feature = "gpu")] render_server_fd: Option<SafeDescriptor>,
     #[cfg(feature = "gpu")] has_vfio_gfx_device: bool,
     #[cfg(feature = "registered_events")] registered_evt_q: &SendTube,
@@ -588,6 +601,7 @@ fn create_virtio_devices(
             add_control_tube(DeviceControlTube::Gpu(gpu_control_host_tube).into());
             let gpu_dev = create_gpu_device(
                 cfg,
+                vm.get_memory(),
                 vm_evt_wrtube,
                 gpu_control_device_tube,
                 resource_bridges,
@@ -828,17 +842,26 @@ fn create_virtio_devices(
     let mut absolute_mouse_idx = 0;
     let mut rotary_idx = 0;
     let mut switches_idx = 0;
+    let mut vibrator_idx = 0;
     let mut multi_touch_idx = 0;
     let mut single_touch_idx = 0;
     let mut trackpad_idx = 0;
     let mut multi_touch_trackpad_idx = 0;
     let mut custom_idx = 0;
+    let mut motion_idx = 0;
+    let mut stylus_idx = 0;
     for input in &cfg.virtio_input {
         let input_dev = match input {
-            InputDeviceOption::Evdev { path } => create_vinput_device(
+            InputDeviceOption::Evdev {
+                path,
+                width_mm,
+                height_mm,
+            } => create_vinput_device(
                 cfg.protection_type,
                 cfg.jail_config.as_ref(),
                 path.as_path(),
+                *width_mm,
+                *height_mm,
             )?,
             InputDeviceOption::Keyboard { path, name } => {
                 // One of these per screen with input enabled, not one per VM: `keyboard_idx`
@@ -963,11 +986,49 @@ fn create_virtio_devices(
                 switches_idx += 1;
                 dev
             }
+            InputDeviceOption::Vibrator { path, name } => {
+                let dev = create_vibrator_device(
+                    cfg.protection_type,
+                    cfg.jail_config.as_ref(),
+                    path.as_path(),
+                    name.as_deref(),
+                    vibrator_idx,
+                )?;
+                vibrator_idx += 1;
+                dev
+            }
             InputDeviceOption::Trackpad {
                 path,
                 width,
                 height,
                 name,
+                contacts: Some(contacts),
+                res,
+                touch_size,
+                haptics,
+            } => {
+                let dev = create_multi_finger_trackpad_device(
+                    cfg.protection_type,
+                    cfg.jail_config.as_ref(),
+                    path.as_path(),
+                    width.unwrap_or(DEFAULT_TOUCH_DEVICE_WIDTH),
+                    height.unwrap_or(DEFAULT_TOUCH_DEVICE_HEIGHT),
+                    res.unwrap_or(0),
+                    *contacts,
+                    touch_size.unwrap_or(false),
+                    haptics.unwrap_or(false),
+                    name.as_deref(),
+                    trackpad_idx,
+                )?;
+                trackpad_idx += 1;
+                dev
+            }
+            InputDeviceOption::Trackpad {
+                path,
+                width,
+                height,
+                name,
+                ..
             } => {
                 let dev = create_trackpad_device(
                     cfg.protection_type,
@@ -999,6 +1060,25 @@ fn create_virtio_devices(
                 multi_touch_trackpad_idx += 1;
                 dev
             }
+            InputDeviceOption::Stylus {
+                path,
+                width,
+                height,
+                name,
+            } => {
+                // Omitted width/height => the normalized range, as MultiTouch's above.
+                let dev = create_stylus_device(
+                    cfg.protection_type,
+                    cfg.jail_config.as_ref(),
+                    path.as_path(),
+                    width.unwrap_or(NORMALIZED_ABS_MAX),
+                    height.unwrap_or(NORMALIZED_ABS_MAX),
+                    name.as_deref(),
+                    stylus_idx,
+                )?;
+                stylus_idx += 1;
+                dev
+            }
             InputDeviceOption::Custom { path, config_path } => {
                 let dev = create_custom_device(
                     cfg.protection_type,
@@ -1008,6 +1088,24 @@ fn create_virtio_devices(
                     config_path.clone(),
                 )?;
                 custom_idx += 1;
+                dev
+            }
+            InputDeviceOption::Motion {
+                path,
+                host_sensors,
+                magnetometer,
+                name,
+            } => {
+                let dev = create_motion_device(
+                    cfg.protection_type,
+                    cfg.jail_config.as_ref(),
+                    path.as_deref(),
+                    *host_sensors,
+                    *magnetometer,
+                    name.as_deref(),
+                    motion_idx,
+                )?;
+                motion_idx += 1;
                 dev
             }
         };
@@ -1110,6 +1208,7 @@ fn create_virtio_devices(
                 snd_params,
                 snd_device_tube,
                 worker_process_pids,
+                helper_pid_labels,
             )?);
         }
     }
@@ -1123,8 +1222,74 @@ fn create_virtio_devices(
     }
 
     #[cfg(feature = "media")]
-    if cfg.simple_media_device {
-        devs.push(create_simple_media_device(cfg.protection_type)?);
+    {
+        // `--simple-media-device` is the old spelling of `--virtio-media kind=simple`, so it adds
+        // a simple device only when the command line does not already ask for one; giving both
+        // used to make two.
+        let simple = (cfg.simple_media_device
+            && !cfg
+                .virtio_media
+                .iter()
+                .any(|m| m.kind == MediaDeviceKind::Simple))
+        .then(|| MediaDeviceConfig {
+            kind: MediaDeviceKind::Simple,
+            card: None,
+            camera_id: None,
+            role: None,
+            allow_sw: false,
+            backend: None,
+            vidc: false,
+            uid: None,
+            gid: None,
+        });
+        let media_devices: Vec<&MediaDeviceConfig> =
+            cfg.virtio_media.iter().chain(simple.iter()).collect();
+
+        // The `media_host` pool, when the VM has one, is created once and its allocator is the
+        // only allocator over the window, for every media device of the VM: the offsets it
+        // hands out are what the guest maps, so two allocators over the same window would alias
+        // each other's buffers (VPU_DESIGN.md §2.2, review B2, D49's band of noise --
+        // logs/vpu_wp/F12-encoder.md). One dup of the descriptor and one host mapping for the
+        // whole VM.
+        //
+        // A device with `uid=` runs in a helper process, which cannot share the allocator's
+        // lock -- so it does not allocate at all: `create_unprivileged_virtio_media_device`
+        // gives each helper a tube (`--pool-fd`) served by a VMM thread that owns that helper's
+        // lease, and the helper reserves and releases offsets through it. (F12 first fixed D49
+        // by carving static per-helper slices; M8 replaced the slices with this, so a 4K
+        // decode's ~190 MiB CAPTURE set can have the pool while the other devices are idle
+        // instead of hitting its 128 MiB slice.)
+        let handle = if media_devices.is_empty() {
+            None
+        } else {
+            match MediaPoolHandle::from_guest_memory(vm.get_memory()) {
+                Some(handle) => Some(handle),
+                None if hypervisor_is_gunyah(cfg) => {
+                    // No silent fallback to the shared-memory BAR here: on Gunyah it would not
+                    // fit next to the GPU's, and the guest would find a device with no usable
+                    // buffers (VPU_DESIGN.md §3.3). This holds even when the guest driver owns
+                    // every queue: the device still needs somewhere to put a host-owned buffer
+                    // the moment the guest asks for one.
+                    bail!("virtio-media on gunyah needs --pre-alloc media-host-mb");
+                }
+                None => None,
+            }
+        };
+        let pool = match handle {
+            None => None,
+            Some(handle) => Some(MediaPool::new(handle)?),
+        };
+
+        for media_cfg in media_devices {
+            devs.push(create_virtio_media_device(
+                cfg.protection_type,
+                media_cfg,
+                pool.clone(),
+                vm.get_memory(),
+                worker_process_pids,
+                helper_pid_labels,
+            )?);
+        }
     }
 
     #[cfg(all(feature = "media", feature = "video-decoder"))]
@@ -1300,6 +1465,8 @@ fn create_devices(
     vfio_container_manager: &mut VfioContainerManager,
     // Stores a set of PID of child processes that are suppose to exit cleanly.
     worker_process_pids: &mut BTreeSet<Pid>,
+    // What to call a helper process crosvm exec'd itself, for the crash log.
+    helper_pid_labels: &mut BTreeMap<u32, String>,
     #[cfg(feature = "vnc")] simplefb_vnc_input_out: &mut VncBindingInput,
 ) -> DeviceResult<Vec<(Box<dyn BusDeviceObj>, Option<Minijail>)>> {
     let mut devices: Vec<(Box<dyn BusDeviceObj>, Option<Minijail>)> = Vec::new();
@@ -1432,6 +1599,7 @@ fn create_devices(
         #[cfg(feature = "balloon")]
         balloon_inflate_tube,
         worker_process_pids,
+        helper_pid_labels,
         #[cfg(feature = "gpu")]
         render_server_fd,
         #[cfg(feature = "gpu")]
@@ -1442,7 +1610,39 @@ fn create_devices(
         simplefb_vnc_input_out,
     )?;
 
+    // --virtio-mmio-input: the input devices wait for the virtio-mmio block devices, so that the
+    // disks keep the first MMIO pages whatever input a VM has.
+    let mut mmio_inputs = Vec::new();
+    let mut mmio_nets = Vec::new();
+    let mut mmio_gpus = Vec::new();
+    let mut mmio_snds = Vec::new();
+    let mut mmio_medias = Vec::new();
+    let mut mmio_consoles = Vec::new();
     for stub in stubs {
+        if cfg.virtio_mmio_input && stub.dev.device_type() == DeviceType::Input {
+            mmio_inputs.push(stub);
+            continue;
+        }
+        if cfg.virtio_mmio_net && stub.dev.device_type() == DeviceType::Net {
+            mmio_nets.push(stub);
+            continue;
+        }
+        if cfg.virtio_mmio_gpu && stub.dev.device_type() == DeviceType::Gpu {
+            mmio_gpus.push(stub);
+            continue;
+        }
+        if cfg.virtio_mmio_snd && stub.dev.device_type() == DeviceType::Sound {
+            mmio_snds.push(stub);
+            continue;
+        }
+        if cfg.virtio_mmio_media && stub.dev.device_type() == DeviceType::Media {
+            mmio_medias.push(stub);
+            continue;
+        }
+        if cfg.virtio_mmio_console && stub.dev.device_type() == DeviceType::Console {
+            mmio_consoles.push(stub);
+            continue;
+        }
         let (msi_host_tube, msi_device_tube) = Tube::pair().context("failed to create tube")?;
         add_control_tube(AnyControlTube::IrqTube(msi_host_tube));
 
@@ -1489,12 +1689,108 @@ fn create_devices(
         devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, stub.jail));
     }
 
+    // Block devices on the virtio-mmio transport. No PCI plumbing: the aarch64 VM builder puts
+    // them on the MMIO bus and wires their queue-notify ioevents and level IRQ. They run in the
+    // VMM process (a jailed proxy is PCI-only here).
+    for disk in &cfg.virtio_mmio_disks {
+        let (disk_host_tube, disk_device_tube) = Tube::pair().context("failed to create tube")?;
+        add_control_tube(DeviceControlTube::Disk(disk_host_tube).into());
+        let stub = DiskConfig::new(disk, Some(disk_device_tube))
+            .create_virtio_device_and_jail(cfg.protection_type, cfg.jail_config.as_ref())?;
+        if stub.jail.is_some() {
+            warn!(
+                "virtio-mmio block {} runs in the VMM process, outside its jail",
+                disk.path.display()
+            );
+        }
+        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), stub.dev)
+            .context("failed to create virtio-mmio device")?;
+        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
+        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+    }
+
+    for stub in mmio_inputs {
+        if stub.jail.is_some() {
+            warn!("virtio-mmio input runs in the VMM process, outside its jail");
+        }
+        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), stub.dev)
+            .context("failed to create virtio-mmio input device")?;
+        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
+        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+    }
+
+    // --virtio-mmio-net: the --net devices diverted onto the MMIO transport, after the inputs.
+    // The device object is the same one --net builds for virtio-pci; only the transport wrapper differs.
+    for stub in mmio_nets {
+        if stub.jail.is_some() {
+            warn!("virtio-mmio net runs in the VMM process, outside its jail");
+        }
+        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), stub.dev)
+            .context("failed to create virtio-mmio net device")?;
+        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
+        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+    }
+
+    // Append the GPU so enabling it does not renumber an existing guest's disks, inputs or net.
+    // The shared-memory BAR plumbing above belongs to PCI. Guest-backed blobs and the
+    // drm2kgsl_host pool work without it; non-pool MAP_BLOB returns a protocol error.
+    for stub in mmio_gpus {
+        if stub.jail.is_some() {
+            warn!("virtio-mmio GPU runs in the VMM process, outside its jail");
+        }
+        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), stub.dev)
+            .context("failed to create virtio-mmio GPU device")?;
+        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
+        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+    }
+
+    // --virtio-mmio-snd: the sound cards, after the GPU so that adding one renumbers nothing. A
+    // card with a uid is a vhost-user frontend to its helper; the transport does not change that.
+    for stub in mmio_snds {
+        if stub.jail.is_some() {
+            warn!("virtio-mmio sound runs in the VMM process, outside its jail");
+        }
+        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), stub.dev)
+            .context("failed to create virtio-mmio sound device")?;
+        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
+        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+    }
+
+    // --virtio-mmio-media: the media devices, after the sound cards so that adding one renumbers
+    // nothing. A device with a uid is a vhost-user frontend to its helper, which takes its MMAP
+    // buffers from the media_host pool; the transport does not change that.
+    for stub in mmio_medias {
+        if stub.jail.is_some() {
+            warn!("virtio-mmio media runs in the VMM process, outside its jail");
+        }
+        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), stub.dev)
+            .context("failed to create virtio-mmio media device")?;
+        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
+        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+    }
+
+    // --virtio-mmio-console: the virtio-console devices, after the media devices so that adding
+    // one renumbers nothing. A named port is a multiport device with its control queues; the
+    // transport does not change that.
+    for stub in mmio_consoles {
+        if stub.jail.is_some() {
+            warn!("virtio-mmio console runs in the VMM process, outside its jail");
+        }
+        let mut dev = VirtioMmioDevice::new(vm.get_memory().clone(), stub.dev)
+            .context("failed to create virtio-mmio console device")?;
+        dev.set_edge_irq(cfg.virtio_mmio_edge_irq);
+        devices.push((Box::new(dev) as Box<dyn BusDeviceObj>, None));
+    }
+
     #[cfg(feature = "usb")]
     if cfg.usb {
-        // Create xhci controller.
+        // Create xhci controller with the same MSI routing channel as other PCI devices.
+        let (msi_host_tube, msi_device_tube) = Tube::pair().context("failed to create tube")?;
+        add_control_tube(AnyControlTube::IrqTube(msi_host_tube));
         let usb_controller = Box::new(XhciController::new(
             vm.get_memory().clone(),
             Box::new(usb_provider),
+            msi_device_tube,
         ));
         devices.push((
             usb_controller,
@@ -1934,6 +2230,7 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         boot_cpu: cfg.boot_cpu,
         #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
         virt_cpufreq_v2: cfg.virt_cpufreq_v2,
+        mbi_spis: cfg.mbi_spis.unwrap_or(0),
         #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
         sve_config: cfg.sve.unwrap_or_default(),
     })
@@ -2303,6 +2600,29 @@ fn run_gunyah(
     )
 }
 
+/// Whether this VM runs on Gunyah, from the same resolution `run_config` makes: an explicit
+/// `--hypervisor`, else the first hypervisor device found. Used before the VM is created, by
+/// devices that must refuse a configuration Gunyah cannot serve.
+#[cfg(feature = "media")]
+fn hypervisor_is_gunyah(cfg: &Config) -> bool {
+    #[cfg(all(
+        unix,
+        any(target_arch = "arm", target_arch = "aarch64"),
+        feature = "gunyah"
+    ))]
+    {
+        return matches!(
+            cfg.hypervisor.clone().or_else(get_default_hypervisor),
+            Some(HypervisorKind::Gunyah { .. })
+        );
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = cfg;
+        false
+    }
+}
+
 /// Choose a default hypervisor if no `--hypervisor` option was specified.
 fn get_default_hypervisor() -> Option<HypervisorKind> {
     let kvm_path = Path::new(KVM_PATH);
@@ -2343,6 +2663,34 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
 }
 
 pub fn run_config(cfg: Config) -> Result<ExitState> {
+    // Every GPU blob a guest makes holds host descriptors (its dma-buf, the renderer object's and the
+    // resource's export): an iPadOS benchmark holding 12,000 buffers at once took crosvm to its 65,536
+    // and the next blob failed with EMFILE, which the guest's driver met as an allocation failure.
+    match base::linux::raise_max_open_files_to_ceiling() {
+        Ok(limit) => info!("open files limit {} (hard {})", limit.rlim_cur, limit.rlim_max),
+        Err(e) => warn!("could not raise the open files limit: {}", e),
+    }
+    #[cfg(all(feature = "kms_display", target_os = "android"))]
+    let _kms_takeover = match cfg.kms_display.as_ref().map(|k| &k.takeover) {
+        Some(crate::crosvm::config::KmsTakeoverMode::Display) => {
+            Some(kms_takeover::Takeover::begin()?)
+        }
+        Some(crate::crosvm::config::KmsTakeoverMode::External) => {
+            kms_takeover::preflight_external()?;
+            None
+        }
+        None => None,
+    };
+    #[cfg(all(feature = "kms_display", target_os = "android"))]
+    if let Some(kms) = &cfg.kms_display {
+        // Check master, native mode and all required properties before allocating guest RAM.
+        // The worker subsequently opens its own card; the selected sentinel owns restoration.
+        drop(gpu_display::GpuDisplay::open_kms(
+            &kms.card, kms.planes == crate::crosvm::config::KmsPlanes::Split,
+        ).context("KMS preflight")?);
+    }
+
+
     // Bridge the `--pre-alloc` GPU pool sizes to the env the in-process renderer + early memory
     // setup expect (NCTX_GFX_POOL_MB), BEFORE any of guest_memory_layout, the gpu device, or the
     // gunyah size-max reads them. The user sets `--pre-alloc`; crosvm no longer requires a
@@ -2368,6 +2716,12 @@ pub fn run_config(cfg: Config) -> Result<ExitState> {
         }
         if let Some(mb) = pa.venus_host_mb {
             std::env::set_var("NCTX_VENUS_POOL_MB", mb.to_string());
+        }
+        if let Some(mb) = pa.media_host_mb {
+            std::env::set_var("NCTX_MEDIA_POOL_MB", mb.to_string());
+        }
+        if let Some(mb) = pa.media_guest_mb {
+            std::env::set_var("NCTX_MEDIA_GUEST_POOL_MB", mb.to_string());
         }
         if let Some(mb) = pa.test_pool_mb {
             std::env::set_var("DROIDVM_TEST_POOL_MB", mb.to_string());
@@ -2558,6 +2912,9 @@ where
         Tube::directional_pair().context("failed to create registered event tube")?;
 
     let mut worker_process_pids = BTreeSet::new();
+    // Helpers crosvm exec'd itself (`device_helper::launch`) are not jailed devices, so nothing
+    // names them in `pid_debug_label_map`; they are collected here and added once the VM exists.
+    let mut helper_pid_labels = BTreeMap::new();
 
     #[cfg(feature = "vnc")]
     let mut simplefb_vnc_input = VncBindingInput::default();
@@ -2578,6 +2935,7 @@ where
         &reg_evt_wrtube,
         &mut vfio_container_manager,
         &mut worker_process_pids,
+        &mut helper_pid_labels,
         #[cfg(feature = "vnc")]
         &mut simplefb_vnc_input,
     )?;
@@ -2773,6 +3131,10 @@ where
     if cfg.protection_type.isolates_memory() {
         linux.vm.get_memory().set_protected();
     }
+
+    // A helper that dies is then logged by name, the way a jailed device's process is, and its
+    // exit is judged as one of crosvm's own children rather than waved through as a stray.
+    linux.pid_debug_label_map.extend(helper_pid_labels);
 
     for tube in linux.vm_request_tubes.drain(..) {
         add_control_tube(TaggedControlTube::Vm(tube).into());
@@ -4133,7 +4495,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     //
     // The guest maps it with ioremap_wc(), so it is write-combining: visibility of guest writes to
     // a GPU reader is a real question here, not a formality.
-    #[cfg(any(feature = "vnc", feature = "android_display"))]
+    #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     let _simplefb_display_thread = (|| -> Option<std::thread::JoinHandle<()>> {
         let sfb_cfg = cfg.simplefb.as_ref()?;
         let guest_mem = linux.vm.get_memory().clone();
@@ -4186,7 +4548,16 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         #[cfg(feature = "android_display")]
         let android_service = cfg
             .android_display_service_for(DisplayScreen::Simplefb)
-            .map(|s| (s.name.clone(), s.transport_cap));
+            .map(|s| (s.name.clone(), s.transport_cap))
+            // A simplefb screen nobody shows is the boot picture of the GPU screen: the firmware,
+            // the bootloader and an early kernel console draw into it before any guest driver sets
+            // a scanout. Its frames go to the GPU screen's window ("#boot": the display service
+            // shared in-process, CPU path, dropped while the GPU scanout presents), so the window
+            // shows something from the first firmware frame on.
+            .or_else(|| {
+                cfg.android_display_service_for(DisplayScreen::Gpu0)
+                    .map(|s| (format!("{}#boot", s.name), s.transport_cap))
+            });
         #[cfg(not(feature = "android_display"))]
         let android_service: Option<(String, crate::crosvm::config::TransportCap)> = None;
 
@@ -4204,7 +4575,35 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                 transport_cap,
             ),
             None => {
-                #[cfg(feature = "vnc")]
+                #[cfg(feature = "webrtc")]
+                if let Some(rtc_cfg) = cfg.webrtc_server_for(DisplayScreen::Simplefb) {
+                    (
+                        simplefb_display::SimplefbDisplayTarget::WebRtc {
+                            addr: rtc_cfg.addr(),
+                            token: rtc_cfg.token.clone(),
+                            stun: rtc_cfg.stun.clone(),
+                            allow_h265: rtc_cfg.allow_h265(),
+                            bitrate_bps: rtc_cfg.bitrate_bps(),
+                            adapt: rtc_cfg.adapt,
+                            input: simplefb_vnc_input,
+                        },
+                        rtc_cfg.transport_cap,
+                    )
+                } else {
+                    let vnc_cfg = cfg.vnc_server_for(DisplayScreen::Simplefb)?;
+                    let host = vnc_cfg.host.as_deref().unwrap_or(DEFAULT_VNC_HOST);
+                    let port = vnc_cfg.port.unwrap_or(DEFAULT_VNC_PORT);
+                    (
+                        simplefb_display::SimplefbDisplayTarget::Vnc {
+                            addr: format!("{}:{}", host, port),
+                            password: vnc_cfg.password.clone(),
+                            hw_encode: vnc_cfg.h264_enabled(),
+                            input: simplefb_vnc_input,
+                        },
+                        vnc_cfg.transport_cap,
+                    )
+                }
+                #[cfg(all(feature = "vnc", not(feature = "webrtc")))]
                 {
                     let vnc_cfg = cfg.vnc_server_for(DisplayScreen::Simplefb)?;
                     let host = vnc_cfg.host.as_deref().unwrap_or(DEFAULT_VNC_HOST);
@@ -5160,7 +5559,7 @@ fn handle_irq_tube_request(
 ) {
     match tube.recv::<VmIrqRequest>() {
         Ok(request) => {
-            let response = {
+            let mut response = {
                 request.execute(
                     |setup| match setup {
                         IrqSetup::Event(irq, ev, device_id, queue_id, device_name) => {
@@ -5191,6 +5590,15 @@ fn handle_irq_tube_request(
                     &mut sys_allocator_mutex.lock(),
                 )
             };
+            // --mbi-spis: hand the device the MBI SPI's line, so that its MSI goes to the
+            // hypervisor without a trip through this thread.
+            #[cfg(target_arch = "aarch64")]
+            if let (VmIrqRequest::AddMsiRoute { gsi, .. }, VmIrqResponse::Ok) = (&request, &response)
+            {
+                if let Some(event) = irq_chip.mbi_route_event(*gsi) {
+                    response = VmIrqResponse::MsiRouteEvent { event };
+                }
+            }
             if let Err(e) = tube.send(&response) {
                 error!("failed to send VmIrqResponse: {}", e);
             }

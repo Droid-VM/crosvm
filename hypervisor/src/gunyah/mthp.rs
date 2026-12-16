@@ -79,6 +79,23 @@ fn trigger_compact() {
     write_file("/proc/sys/vm/compact_memory", "1\n");
 }
 
+/// Read `pool_avail` from `gh_hugepage_reserve`'s `refill_stat` if loaded.
+/// Capping 2 MiB THP/MADV_COLLAPSE to `pool_avail` prevents excess chunks from
+/// falling back to buddy order-9 CMA blocks, which `ghsm_ioctl` (`FOLL_LONGTERM`)
+/// would otherwise have to migrate back out of CMA (and can livelock in
+/// `isolate_migratepages_block` -> `reclaim_throttle` under `too_many_isolated`).
+fn read_reserve_pool_avail() -> Option<usize> {
+    let text = fs::read_to_string("/sys/module/gh_hugepage_reserve/parameters/refill_stat").ok()?;
+    for tok in text.split_whitespace() {
+        if let Some(val) = tok.strip_prefix("pool_avail=") {
+            if let Ok(n) = val.parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 // ── public API ──────────────────────────────────────────────────────────────
 
 /// Result of [`prepare_lend_region`]: carries a per-2MB bitmap indicating
@@ -151,12 +168,37 @@ pub unsafe fn prepare_lend_region(host_addr: *mut u8, size: u64) -> LendPrepResu
         }
     }
 
-    // Request THPs for the whole region
-    let ret = libc::madvise(host_addr as *mut libc::c_void, size as usize, libc::MADV_HUGEPAGE);
-    info!(
-        "GH: MADV_HUGEPAGE: {}",
-        if ret == 0 { "OK" } else { "FAILED" }
-    );
+    // Cap 2 MiB THP/collapse to the reserve pool's available 2 MiB folios when
+    // gh_hugepage_reserve is loaded so excess chunks stay as non-CMA 4 KiB Movable
+    // pages (coalesced by gunyah_share) instead of collapsing into CMA order-9 blocks.
+    let num_2mb_chunks = (size / (2 * 1024 * 1024)) as usize;
+    let pool_cap_2mb = read_reserve_pool_avail().filter(|&avail| avail < num_2mb_chunks);
+    let hugepage_len = match pool_cap_2mb {
+        Some(avail) => {
+            info!(
+                "GH: capping 2MB THP/collapse to reserve pool_avail={} / {} chunks (tail {} MB stays 4KB non-CMA)",
+                avail,
+                num_2mb_chunks,
+                (num_2mb_chunks - avail) * 2
+            );
+            (avail as u64) * 2 * 1024 * 1024
+        }
+        None => size,
+    };
+
+    // Request THPs only for the reserve-backed prefix
+    if hugepage_len > 0 {
+        let ret = libc::madvise(
+            host_addr as *mut libc::c_void,
+            hugepage_len as usize,
+            libc::MADV_HUGEPAGE,
+        );
+        info!(
+            "GH: MADV_HUGEPAGE ({} MB): {}",
+            hugepage_len >> 20,
+            if ret == 0 { "OK" } else { "FAILED" }
+        );
+    }
 
     // ── Phase 2: populate in 64 MB batches ──────────────────────────
 
@@ -207,8 +249,15 @@ pub unsafe fn prepare_lend_region(host_addr: *mut u8, size: u64) -> LendPrepResu
         for level in COLLAPSE_LEVELS {
             let csize = level.size;
             let corder = level.order;
+            if corder < 9 && pool_cap_2mb.is_some() {
+                continue;
+            }
             let units_per_chunk = (csize / MAP_UNIT) as usize;
-            let num_chunks = (size / csize) as usize;
+            let num_chunks = if corder == 9 {
+                pool_cap_2mb.unwrap_or((size / csize) as usize)
+            } else {
+                (size / csize) as usize
+            };
             let mut collapsed: u64 = 0;
             let mut skipped: u64 = 0;
             let mut failed: u64 = 0;

@@ -35,6 +35,7 @@ use devices::serial_device::SerialParameters;
 use devices::vmwdt::VMWDT_DEFAULT_CLOCK_HZ;
 use devices::vmwdt::VMWDT_DEFAULT_TIMEOUT_SEC;
 use devices::Bus;
+use devices::BusDevice;
 use devices::BusDeviceObj;
 use devices::BusError;
 use devices::BusType;
@@ -65,6 +66,7 @@ use hypervisor::DeviceKind;
 use hypervisor::Hypervisor;
 use hypervisor::HypervisorCap;
 use hypervisor::HypervisorKind;
+use hypervisor::IoEventAddress;
 use hypervisor::MemCacheType;
 use hypervisor::ProtectionType;
 use hypervisor::VcpuAArch64;
@@ -189,6 +191,12 @@ const AARCH64_RTC_IRQ: u32 = 1;
 
 // The Goldfish battery device gets the 3rd interrupt line
 const AARCH64_BAT_IRQ: u32 = 3;
+// and the page after the MBI frame, outside the PCI window. It came from the PCI window's own
+// allocator, after the BARs, and the FDT gives the guest that whole window: a guest that assigns
+// the BARs itself (macOS's IOPCIConfigurator) put a BAR over the battery as soon as its layout
+// ran past the last BAR crosvm had placed (one xHCI controller more), and that device never
+// answered. Its address no longer moves with the PCI devices a VM has either.
+const AARCH64_BAT_MMIO_ADDR: u64 = 0x8000;
 
 // Place the virtual watchdog device at page 3
 const AARCH64_VMWDT_ADDR: u64 = 0x3000;
@@ -206,12 +214,25 @@ const AARCH64_GPIO_ADDR: u64 = 0x4000;
 // must not squat on it, so it lives at page 0x6000.
 const AARCH64_SBSA_UART_BASE: u64 = 0x6000;
 const AARCH64_SBSA_UART_SIZE: u64 = 0x1000;
+
+// virtio-mmio devices (--virtio-mmio-block): one 4 KiB page each from a free spot of the low
+// MMIO area, below the GIC and inside what Gunyah traps to the VMM. 32 pages, to 0x0a02_0000
+// (nothing else lives there; pflash ends at 0x0480_0000): an iPadOS guest's disks, input
+// devices, net, GPU, sound and media devices took all 16 before any virtio-console port.
+const AARCH64_VIRTIO_MMIO_BASE: u64 = 0x0a00_0000;
+const AARCH64_VIRTIO_MMIO_STRIDE: u64 = 0x1000;
+const AARCH64_VIRTIO_MMIO_MAX: usize = 32;
 // DroidVM PmReset: ACPI reduced-hardware power controller backing the FADT's
 // SLEEP_CONTROL_REG (0x5000) / SLEEP_STATUS_REG (0x5004) / RESET_REG (0x5008).
 // Windows-on-ARM has no PSCI, so power-off/reboot come through these registers.
 // One 4k page keeps the whole FADT-declared block inside a single mapping.
 const AARCH64_PMRESET_ADDR: u64 = 0x5000;
 const AARCH64_PMRESET_SIZE: u64 = 0x1000;
+// GICv3 message-based interrupts (--mbi-spis): the doorbell frame (devices::MbiFrame, a GICv2m MSI
+// frame) that mbi-alias and the MADT's GIC MSI Frame point at; an MSI's address is its
+// MSI_SETSPI_NS. The MBI SPIs follow the ones the board wires (AARCH64_GIC_NR_SPIS).
+const AARCH64_MBI_FRAME_ADDR: u64 = 0x7000;
+const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
 // The GPIO controller gets one 4k page
 const AARCH64_GPIO_SIZE: u64 = 0x1000;
 // The GPIO controller uses a fixed high SPI (like the vmwdt) so it does not
@@ -418,6 +439,8 @@ pub enum Error {
     CustomPvmFwLoadFailure(arch::LoadImageError),
     #[error("vm created wrong kind of vcpu")]
     DowncastVcpu,
+    #[error("failed to set up the MBI SPIs: {0}")]
+    EnableMbi(base::Error),
     #[error("failed to enable singlestep execution: {0}")]
     EnableSinglestep(base::Error),
     #[error("failed to finalize IRQ chip: {0}")]
@@ -478,14 +501,20 @@ pub enum Error {
     ReadReg(base::Error),
     #[error("error reading CPU registers: {0}")]
     ReadRegs(base::Error),
+    #[error("failed to register an ioevent: {0}")]
+    RegisterIoevent(base::Error),
     #[error("failed to register irq fd: {0}")]
     RegisterIrqfd(base::Error),
+    #[error("error registering the MBI doorbell frame: {0}")]
+    RegisterMbiFrame(BusError),
     #[error("error registering PCI bus: {0}")]
     RegisterPci(BusError),
     #[error("error registering pflash device: {0}")]
     RegisterPflash(BusError),
     #[error("error registering virtual cpufreq device: {0}")]
     RegisterVirtCpufreq(BusError),
+    #[error("error registering virtio-mmio device: {0}")]
+    RegisterVirtioMmio(BusError),
     #[error("error registering virtual socket device: {0}")]
     RegisterVsock(arch::DeviceRegistrationError),
     #[error("failed to set device attr: {0}")]
@@ -504,6 +533,8 @@ pub enum Error {
     Unsupported,
     #[error("failed to initialize VCPU: {0}")]
     VcpuInit(base::Error),
+    #[error("too many virtio-mmio devices: {0} (at most {AARCH64_VIRTIO_MMIO_MAX})")]
+    VirtioMmioTooMany(usize),
     #[error("error writing guest memory: {0}")]
     WriteGuestMemory(GuestMemoryError),
     #[error("error writing CPU register: {0}")]
@@ -760,6 +791,42 @@ fn pool_specs() -> Vec<PoolSpec> {
             purpose: MemoryRegionPurpose::VenusPool,
             consume_system_mem: true,
             prealloc: venus,
+            step: 0,
+            max_grants: 0,
+            gap_before: 0,
+        });
+    }
+
+    // The virtio-media pools. Both are fully pre-shared (step 0): a growable one would need
+    // runtime grants over a share device the development phone does not load, and would put a
+    // second growable pool into the `pool_id` ordering, which is assigned by call order in the
+    // device tree and by address order on the host. See VPU_DESIGN.md §2.2.
+    let media = mb("NCTX_MEDIA_POOL_MB");
+    if media != 0 {
+        out.push(PoolSpec {
+            name: "media_host",
+            size: media,
+            purpose: MemoryRegionPurpose::MediaPool,
+            // Host-owned, like the other three host pools: the media device's own buffers, sized
+            // by how many streams the VM runs rather than by how much memory it was given.
+            consume_system_mem: true,
+            prealloc: media,
+            step: 0,
+            max_grants: 0,
+            gap_before: 0,
+        });
+    }
+
+    let media_guest = mb("NCTX_MEDIA_GUEST_POOL_MB");
+    if media_guest != 0 {
+        out.push(PoolSpec {
+            name: "media_guest",
+            size: media_guest,
+            purpose: MemoryRegionPurpose::MediaPoolGuest,
+            // Guest-owned, like gpu_guest: the guest driver allocates from it, it is the VM's
+            // memory, and it stays on top of `--mem` rather than inside it.
+            consume_system_mem: false,
+            prealloc: media_guest,
             step: 0,
             max_grants: 0,
             gap_before: 0,
@@ -1436,9 +1503,12 @@ impl arch::LinuxArch for AArch64 {
 
         let pci_root = Arc::new(Mutex::new(pci));
         let pci_bus = Arc::new(Mutex::new(PciConfigMmio::new(pci_root.clone(), 12)));
-        let (platform_devices, _others): (Vec<_>, Vec<_>) = others
+        let (platform_devices, others): (Vec<_>, Vec<_>) = others
             .into_iter()
             .partition(|(dev, _)| dev.as_platform_device().is_some());
+        let (virtio_mmio_devices, _others): (Vec<_>, Vec<_>) = others
+            .into_iter()
+            .partition(|(dev, _)| dev.as_virtio_mmio_device().is_some());
 
         let platform_devices = platform_devices
             .into_iter()
@@ -1457,6 +1527,65 @@ impl arch::LinuxArch for AArch64 {
             )
             .map_err(Error::CreatePlatformBus)?;
         pid_debug_label_map.append(&mut platform_pid_debug_label_map);
+
+        // virtio-mmio devices: a page each from AARCH64_VIRTIO_MMIO_BASE, a level SPI each (the
+        // virtio-pci INTx shape) or, with --virtio-mmio-edge-irq, an edge SPI (Gunyah loses level
+        // irqfd interrupts to WFI vCPUs), and their queue-notify ioevents registered with the
+        // hypervisor.
+        // They live in this process; a jail would need a proxy that only PCI devices get here.
+        if virtio_mmio_devices.len() > AARCH64_VIRTIO_MMIO_MAX {
+            return Err(Error::VirtioMmioTooMany(virtio_mmio_devices.len()));
+        }
+        let mut virtio_mmio_fdt = Vec::new();
+        for (index, (dev, _jail)) in virtio_mmio_devices.into_iter().enumerate() {
+            let mut dev = dev.into_virtio_mmio_device().unwrap();
+            let base = AARCH64_VIRTIO_MMIO_BASE + index as u64 * AARCH64_VIRTIO_MMIO_STRIDE;
+            dev.set_mmio_base(base);
+            let irq = system_allocator.allocate_irq().ok_or(Error::AllocateIrq)?;
+            let irq_evt = devices::IrqLevelEvent::new().map_err(Error::CreateEvent)?;
+            dev.assign_irq(&irq_evt, irq);
+            for (event, addr, datamatch) in dev.ioevents() {
+                vm.register_ioevent(event, IoEventAddress::Mmio(addr), datamatch)
+                    .map_err(Error::RegisterIoevent)?;
+            }
+            let source = IrqEventSource {
+                device_id: dev.device_id(),
+                queue_id: 0,
+                device_name: dev.debug_label(),
+            };
+            let edge = dev.edge_irq();
+            if edge {
+                // The device writes the level event's trigger; nothing waits on its resample.
+                let edge_evt = devices::IrqEdgeEvent::from_event(
+                    irq_evt.get_trigger().try_clone().map_err(Error::CloneEvent)?,
+                );
+                irq_chip
+                    .register_edge_irq_event(irq, &edge_evt, source)
+                    .map_err(Error::RegisterIrqfd)?;
+            } else {
+                irq_chip
+                    .register_level_irq_event(irq, &irq_evt, source)
+                    .map_err(Error::RegisterIrqfd)?;
+            }
+            base::info!(
+                "virtio-mmio: {} at {:#x} irq {} {}",
+                dev.debug_label(),
+                base,
+                irq,
+                if edge { "edge" } else { "level" }
+            );
+            // These devices stay in the VMM after PCI/platform sandbox setup. Forward the
+            // same lifecycle callback as the other buses: GPU starts its renderer worker here.
+            dev.on_sandboxed();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(*dev)),
+                    base,
+                    devices::virtio::VIRTIO_MMIO_REGION_SZ,
+                )
+                .map_err(Error::RegisterVirtioMmio)?;
+            virtio_mmio_fdt.push((base, devices::virtio::VIRTIO_MMIO_REGION_SZ, irq, edge));
+        }
 
         let (vmwdt_host_tube, vmwdt_control_tube) = Tube::pair().map_err(Error::CreateTube)?;
         let pm = Self::add_arch_devs(
@@ -1686,6 +1815,7 @@ impl arch::LinuxArch for AArch64 {
                     &mmio_bus,
                     irq_chip.as_irq_chip_mut(),
                     bat_irq,
+                    Some(AARCH64_BAT_MMIO_ADDR),
                     system_allocator,
                     #[cfg(feature = "swap")]
                     swap_controller,
@@ -1769,6 +1899,15 @@ impl arch::LinuxArch for AArch64 {
             .map(|r| (r.guest_addr.offset(), r.size as u64));
         let mut drm2kgsl_resv: Option<(u64, u64)> = None;
         let mut venus_resv: Option<(u64, u64)> = None;
+        // The virtio-media pools: only (gpa, size), for the two reserved-memory nodes. Neither
+        // gets env vars. The host pool's consumer is the media device, which is built here in the
+        // VMM (or exec'd from here as a vhost-user helper) and takes the region itself through
+        // `vm_memory::MediaPoolHandle::from_guest_memory` -- the env-var handoff exists for the
+        // renderer, which is forked before any of this runs and cannot be handed a descriptor.
+        // The guest pool has no host-side consumer at all: the guest driver owns it and the host
+        // meets it as ordinary guest addresses in a scatter-gather list.
+        let mut media_resv: Option<(u64, u64)> = None;
+        let mut media_guest_resv: Option<(u64, u64)> = None;
         let gpu_resv: Option<(u64, u64)> = {
             let mut found = None;
             for region in vm.get_memory().regions() {
@@ -1873,8 +2012,75 @@ impl arch::LinuxArch for AArch64 {
                     );
                     venus_resv = Some((gpa, region.size as u64));
                 }
+                // virtio-media host pool. Logged with the same shape as the pools above -- a
+                // missing pool and a pool that was never blessed look identical from the guest,
+                // and this line is what tells the two apart in a boot log -- but deliberately
+                // exported through no env at all: see the declaration of `media_resv`.
+                #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+                if region.options.purpose == vm_memory::MemoryRegionPurpose::MediaPool {
+                    let gpa = region.guest_addr.offset();
+                    base::warn!(
+                        "MEDIA-POOL: MediaPool region gpa={:#x} size={:#x} fd={} off={:#x} \
+                         hva={:#x} (blessed by GunyahVm::new)",
+                        gpa,
+                        region.size,
+                        region.shm.as_raw_descriptor(),
+                        region.shm_offset,
+                        region.host_addr,
+                    );
+                    media_resv = Some((gpa, region.size as u64));
+                }
+                // virtio-media guest pool: the `media_guest` node and nothing else, exactly like
+                // GpuPoolGuest. The guest driver finds it by name and owns the allocator.
+                #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+                if region.options.purpose == vm_memory::MemoryRegionPurpose::MediaPoolGuest {
+                    let gpa = region.guest_addr.offset();
+                    base::warn!(
+                        "MEDIA-POOL: MediaPoolGuest region gpa={:#x} size={:#x} \
+                         (blessed, guest-owned)",
+                        gpa,
+                        region.size,
+                    );
+                    media_guest_resv = Some((gpa, region.size as u64));
+                }
             }
             found
+        };
+
+        // --mbi-spis: MSI/MSI-X for PCI devices on GIC MBI SPIs. Their lines are registered now,
+        // before the hypervisor's part of the tree is written, as Gunyah wants; from here on, an
+        // edge event the irq chip is given is an MSI vector it relays to one of them.
+        let mbi = if components.mbi_spis > 0 {
+            let base_spi = devices::AARCH64_GIC_NR_SPIS;
+            for spi in base_spi..base_spi + components.mbi_spis {
+                if !system_allocator.reserve_irq(spi) {
+                    return Err(Error::AllocateIrq);
+                }
+            }
+            let spis = irq_chip
+                .enable_mbi(
+                    base_spi,
+                    components.mbi_spis,
+                    AARCH64_MBI_FRAME_ADDR + devices::MBI_SETSPI_NS,
+                )
+                .map_err(Error::EnableMbi)?;
+            let base_intid = 32 + base_spi;
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(devices::MbiFrame::new(base_intid, spis))),
+                    AARCH64_MBI_FRAME_ADDR,
+                    AARCH64_MBI_FRAME_SIZE,
+                )
+                .map_err(Error::RegisterMbiFrame)?;
+            base::info!(
+                "MBI: INTID {}..{} doorbell {:#x}",
+                base_intid,
+                base_intid + components.mbi_spis - 1,
+                AARCH64_MBI_FRAME_ADDR + devices::MBI_SETSPI_NS
+            );
+            Some((base_intid, components.mbi_spis, AARCH64_MBI_FRAME_ADDR))
+        } else {
+            None
         };
 
         // The tree has a smaller slot in a pseudo-unprotected VM: it shares a 2 MiB lent region
@@ -1915,6 +2121,8 @@ impl arch::LinuxArch for AArch64 {
             gpu_resv,
             gpu_guest_resv,
             venus_resv,
+            media_resv,
+            media_guest_resv,
             test_pool_resv,
             shim_handoff_resv,
             drm2kgsl_resv,
@@ -1943,6 +2151,8 @@ impl arch::LinuxArch for AArch64 {
             &components.smbios,
             pflash_cfg,
             sbsa_uart_cfg,
+            &virtio_mmio_fdt,
+            mbi,
         )
         .map_err(Error::CreateFdt)?;
 
@@ -2495,6 +2705,87 @@ impl AArch64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `pool_specs()` lays the pools out in list order, and list order is guest-physical order.
+    ///
+    /// The media pools go in after the four that were there before and before the test pools, so
+    /// the layout reads gfx / gpu_guest / drm2kgsl / venus / media_host / media_guest / test.
+    /// That is not cosmetic: the growable pools' `pool_id` is handed to the guest in device-tree
+    /// call order and looked up on the host by address rank, and the two agree only while a
+    /// pool's position in this list matches its position in `create_fdt` (see `fdt.rs`). Both
+    /// media pools are non-growable, so they take no `pool_id` -- but they sit between the one
+    /// growable pool that exists and the test pools, which is exactly where inserting them in the
+    /// wrong place would have moved the test pools' ids without changing a single test.
+    ///
+    /// This is the only test in this module that touches the environment, deliberately:
+    /// `pool_specs()` reads process-global state, and two tests setting it would race.
+    #[test]
+    fn pool_specs_orders_the_media_pools_after_the_gpu_pools() {
+        for (var, mb) in [
+            ("NCTX_GFX_POOL_MB", "16"),
+            ("NCTX_GFX_GUEST_POOL_MB", "32"),
+            ("NCTX_DRM2KGSL_POOL_MB", "8"),
+            ("NCTX_VENUS_POOL_MB", "8"),
+            ("NCTX_MEDIA_POOL_MB", "256"),
+            ("NCTX_MEDIA_GUEST_POOL_MB", "128"),
+            ("DROIDVM_TEST_POOL_MB", "4"),
+        ] {
+            std::env::set_var(var, mb);
+        }
+
+        let specs = pool_specs();
+        let names: Vec<&str> = specs.iter().map(|p| p.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "gfx_host",
+                "gpu_guest",
+                "drm2kgsl_host",
+                "venus_host",
+                "media_host",
+                "media_guest",
+                "test",
+            ]
+        );
+
+        let media_host = specs.iter().find(|p| p.name == "media_host").unwrap();
+        assert_eq!(media_host.purpose, MemoryRegionPurpose::MediaPool);
+        assert_eq!(media_host.size, 256 << 20);
+        // Fully pre-shared: a non-growable pool must have prealloc == size, or the difference is
+        // memory the guest was told about and could never obtain (reads there return zeros).
+        assert_eq!(media_host.prealloc, media_host.size);
+        assert_eq!(media_host.step, 0);
+        // Host-owned, so it comes out of `--mem` like the other three host pools.
+        assert!(media_host.consume_system_mem);
+
+        let media_guest = specs.iter().find(|p| p.name == "media_guest").unwrap();
+        assert_eq!(media_guest.purpose, MemoryRegionPurpose::MediaPoolGuest);
+        assert_eq!(media_guest.size, 128 << 20);
+        assert_eq!(media_guest.prealloc, media_guest.size);
+        assert_eq!(media_guest.step, 0);
+        // Guest-owned, so it is additive to `--mem`, like gpu_guest.
+        assert!(!media_guest.consume_system_mem);
+
+        // The host pool is inside `--mem`; the guest pool is not. Rounded to the 2 MiB folio the
+        // share path backs a pool in, which both of these already are.
+        let expected_host_bytes = (16 + 8 + 8 + 256) << 20;
+        assert_eq!(sys_ram_pool_bytes(), expected_host_bytes);
+
+        // A pool whose knob is absent is not created at all.
+        for var in [
+            "NCTX_MEDIA_POOL_MB",
+            "NCTX_MEDIA_GUEST_POOL_MB",
+            "NCTX_GFX_POOL_MB",
+            "NCTX_GFX_GUEST_POOL_MB",
+            "NCTX_DRM2KGSL_POOL_MB",
+            "NCTX_VENUS_POOL_MB",
+            "DROIDVM_TEST_POOL_MB",
+        ] {
+            std::env::remove_var(var);
+        }
+        assert!(pool_specs().is_empty());
+        assert_eq!(sys_ram_pool_bytes(), 0);
+    }
 
     #[test]
     fn vcpu_init_unprotected_kernel() {

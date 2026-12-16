@@ -52,6 +52,140 @@ pub fn new_multitouch_trackpad_config(
     )
 }
 
+/// The most fingers a multi-finger trackpad reports: evdev counts them up to BTN_TOOL_QUINTTAP, and
+/// a Windows Precision Touchpad reports at most five as well.
+pub const TRACKPAD_MAX_CONTACTS: u32 = 5;
+/// The top of a multi-finger trackpad's contact size axes. A fraction of the most the host's panel
+/// reports rather than a length: phone panels report contact size in units of their own, which
+/// Android does not calibrate, so there is no millimetre to give.
+pub const TRACKPAD_TOUCH_SIZE_MAX: u32 = 255;
+
+/// A multi-finger trackpad's haptic feedback (`haptics`), which the guest sends the device through
+/// the status queue and the device hands to the socket: EV_FF, the code a waveform of the HID
+/// Haptics page (0x0e) a haptic touchpad plays -- the low byte of its usage, 0x1003 Click being 0x03
+/// -- and the value its intensity in percent (bits 0-7; 0 for the host's own), how many times more
+/// to play it (bits 8-15) and the milliseconds from one start to the next (bits 16-31). A
+/// continuous waveform plays until a stop. None of the guests' own drivers read EV_FF on a
+/// trackpad: this is for the ones written for it (a Windows Precision Touchpad's haptics, the
+/// actuator of a macOS guest's Magic Trackpad).
+pub const TRACKPAD_HAPTIC_STOP: u16 = 0x02;
+pub const TRACKPAD_HAPTIC_CLICK: u16 = 0x03;
+pub const TRACKPAD_HAPTIC_BUZZ: u16 = 0x04;
+pub const TRACKPAD_HAPTIC_RUMBLE: u16 = 0x05;
+pub const TRACKPAD_HAPTIC_PRESS: u16 = 0x06;
+pub const TRACKPAD_HAPTIC_RELEASE: u16 = 0x07;
+
+/// Instantiates a VirtioInputConfig object for a multi-finger trackpad, as evdev describes a
+/// touchpad (Linux's hid-multitouch and libinput's): INPUT_PROP_POINTER and no buttons, so a click
+/// is the guest's (a tap) -- the surface it stands for is a phone's screen, which cannot be pressed.
+/// One MT slot per finger, BTN_TOUCH and BTN_TOOL_FINGER.. for the number of fingers down,
+/// ABS_MT_POSITION_X/Y and ABS_X/Y at `res` units per millimetre, ABS_MT_TOOL_TYPE to mark a palm,
+/// ABS_MT_TOUCH_MAJOR/MINOR only when `touch_size` says the host has them, MSC_TIMESTAMP for
+/// when the host sampled each frame (they arrive batched), and with `haptics` the EV_FF waveforms
+/// of its haptic feedback (TRACKPAD_HAPTIC_*).
+#[allow(clippy::too_many_arguments)]
+pub fn new_multi_finger_trackpad_config(
+    idx: u32,
+    width: u32,
+    height: u32,
+    res: u32,
+    contacts: u32,
+    touch_size: bool,
+    haptics: bool,
+    name: Option<&str>,
+) -> VirtioInputConfig {
+    let contacts = contacts.clamp(1, TRACKPAD_MAX_CONTACTS);
+    let name = name
+        .map(str::to_owned)
+        .unwrap_or(format!("Crosvm Virtio Trackpad {idx}"));
+    VirtioInputConfig::new(
+        virtio_input_device_ids::new(0, 0, 0, 0),
+        name,
+        format!("virtio-trackpad-{idx}"),
+        virtio_input_bitmap::from_bits(&[INPUT_PROP_POINTER]),
+        multi_finger_trackpad_events(contacts, touch_size, haptics),
+        multi_finger_trackpad_absinfo(width, height, res, contacts, touch_size),
+    )
+}
+
+fn multi_finger_trackpad_events(
+    contacts: u32,
+    touch_size: bool,
+    haptics: bool,
+) -> BTreeMap<u16, virtio_input_bitmap> {
+    let tools = [
+        BTN_TOOL_FINGER,
+        BTN_TOOL_DOUBLETAP,
+        BTN_TOOL_TRIPLETAP,
+        BTN_TOOL_QUADTAP,
+        BTN_TOOL_QUINTTAP,
+    ];
+    let mut keys = vec![BTN_TOUCH];
+    keys.extend_from_slice(&tools[..contacts as usize]);
+    let mut axes = vec![
+        ABS_X,
+        ABS_Y,
+        ABS_MT_SLOT,
+        ABS_MT_TRACKING_ID,
+        ABS_MT_POSITION_X,
+        ABS_MT_POSITION_Y,
+        ABS_MT_TOOL_TYPE,
+    ];
+    if touch_size {
+        axes.extend_from_slice(&[ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR]);
+    }
+    let mut supported_events: BTreeMap<u16, virtio_input_bitmap> = BTreeMap::new();
+    supported_events.insert(EV_KEY, virtio_input_bitmap::from_bits(&keys));
+    supported_events.insert(EV_ABS, virtio_input_bitmap::from_bits(&axes));
+    supported_events.insert(EV_MSC, virtio_input_bitmap::from_bits(&[MSC_TIMESTAMP]));
+    if haptics {
+        supported_events.insert(
+            EV_FF,
+            virtio_input_bitmap::from_bits(&[
+                TRACKPAD_HAPTIC_STOP,
+                TRACKPAD_HAPTIC_CLICK,
+                TRACKPAD_HAPTIC_BUZZ,
+                TRACKPAD_HAPTIC_RUMBLE,
+                TRACKPAD_HAPTIC_PRESS,
+                TRACKPAD_HAPTIC_RELEASE,
+            ]),
+        );
+    }
+    supported_events
+}
+
+fn multi_finger_trackpad_absinfo(
+    width: u32,
+    height: u32,
+    res: u32,
+    contacts: u32,
+    touch_size: bool,
+) -> BTreeMap<u16, virtio_input_absinfo> {
+    let x = virtio_input_absinfo::new(0, width, 0, 0).with_res(res);
+    let y = virtio_input_absinfo::new(0, height, 0, 0).with_res(res);
+    let mut absinfo: BTreeMap<u16, virtio_input_absinfo> = BTreeMap::new();
+    absinfo.insert(ABS_X, x);
+    absinfo.insert(ABS_Y, y);
+    absinfo.insert(
+        ABS_MT_SLOT,
+        virtio_input_absinfo::new(0, contacts - 1, 0, 0),
+    );
+    absinfo.insert(
+        ABS_MT_TRACKING_ID,
+        virtio_input_absinfo::new(0, 65535, 0, 0),
+    );
+    absinfo.insert(ABS_MT_POSITION_X, x);
+    absinfo.insert(ABS_MT_POSITION_Y, y);
+    // MT_TOOL_FINGER (0) up to MT_TOOL_PALM (2).
+    absinfo.insert(ABS_MT_TOOL_TYPE, virtio_input_absinfo::new(0, 2, 0, 0));
+    if touch_size {
+        let size = virtio_input_absinfo::new(0, TRACKPAD_TOUCH_SIZE_MAX, 0, 0);
+        absinfo.insert(ABS_MT_TOUCH_MAJOR, size);
+        absinfo.insert(ABS_MT_TOUCH_MINOR, size);
+    }
+    absinfo
+}
+
 /// Instantiates a VirtioInputConfig object with the default configuration for a mouse.
 /// It supports left, right and middle buttons, as wel as X, Y and wheel relative axes.
 pub fn new_mouse_config(idx: u32, name: Option<&str>) -> VirtioInputConfig {
@@ -126,6 +260,38 @@ pub fn new_switches_config(idx: u32) -> VirtioInputConfig {
     )
 }
 
+/// FF_RUMBLE from <linux/input.h>: the one effect a vibrator offers.
+pub const FF_RUMBLE: u16 = 0x50;
+/// The vibrator's ids (BUS_VIRTUAL and DroidVM's), by which a guest driver finds it: Linux's
+/// virtio-input gives a device no force feedback of its own, so a guest that offers rumble on the
+/// vibrator's behalf has nothing but the ids to know it by.
+pub const VIBRATOR_BUSTYPE: u16 = 0x06;
+pub const VIBRATOR_VENDOR: u16 = 0x4456;
+pub const VIBRATOR_PRODUCT: u16 = 0x0001;
+
+/// Instantiates a VirtioInputConfig object with the default configuration for a vibrator: a device
+/// that only listens, declaring EV_FF with FF_RUMBLE. The guest drives it through the status queue,
+/// one event per change: EV_FF, code FF_RUMBLE, value the strong magnitude in the high 16 bits and
+/// the weak in the low (0..0xffff each, as an ff_rumble_effect has them; both 0 stops). The guest
+/// times its effects itself (Linux's memless force feedback does), so the host only follows the
+/// magnitude it is told. Everything the guest sends goes to the device's socket.
+pub fn new_vibrator_config(idx: u32, name: Option<&str>) -> VirtioInputConfig {
+    let name = name
+        .map(str::to_owned)
+        .unwrap_or(format!("Crosvm Virtio Vibrator {idx}"));
+    let mut supported_events: BTreeMap<u16, virtio_input_bitmap> = BTreeMap::new();
+    supported_events.insert(EV_FF, virtio_input_bitmap::from_bits(&[FF_RUMBLE]));
+    VirtioInputConfig::new(
+        // new() takes the product before the vendor.
+        virtio_input_device_ids::new(VIBRATOR_BUSTYPE, VIBRATOR_PRODUCT, VIBRATOR_VENDOR, 1),
+        name,
+        format!("virtio-vibrator-{idx}"),
+        virtio_input_bitmap::new([0u8; 128]),
+        supported_events,
+        BTreeMap::new(),
+    )
+}
+
 /// Instantiates a VirtioInputConfig object with the default configuration for a collection of
 /// rotary.
 pub fn new_rotary_config(idx: u32) -> VirtioInputConfig {
@@ -137,6 +303,174 @@ pub fn new_rotary_config(idx: u32) -> VirtioInputConfig {
         default_rotary_events(),
         BTreeMap::new(),
     )
+}
+
+/// Units per g of the motion sensors' acceleration axes, and their bound (16 g).
+pub const MOTION_ACCEL_PER_G: i32 = 256;
+pub const MOTION_ACCEL_MAX: i32 = 16 * MOTION_ACCEL_PER_G;
+/// Units per degree per second of the motion sensors' angular velocity axes, and their bound
+/// (about 2048 degrees per second).
+pub const MOTION_GYRO_PER_DEG_S: i32 = 16;
+pub const MOTION_GYRO_MAX: i32 = 32767;
+
+/// The magnetometer's axes on a motion-sensor device that has one: the magnetic field on the
+/// first three hat axes (ABS_HAT0X, ABS_HAT0Y, ABS_HAT1X: evdev has no codes for a magnetic field,
+/// and a hat is something no accelerometer has) in units per microtesla, and on the fourth
+/// (ABS_HAT1Y) the heading: the angle from magnetic north to the device's Y axis, clockwise seen
+/// from above, tilt-compensated with the acceleration (what Android's getOrientation calls the
+/// azimuth), in hundredths of a degree. What an HID Compass 3D sensor reports, field and heading.
+pub const MOTION_MAGN_FIRST_AXIS: u16 = ABS_HAT0X;
+pub const MOTION_HEADING_AXIS: u16 = ABS_HAT1Y;
+pub const MOTION_MAGN_PER_UT: i32 = 16;
+pub const MOTION_MAGN_MAX: i32 = 32767;
+pub const MOTION_HEADING_PER_DEG: i32 = 100;
+pub const MOTION_HEADING_MAX: i32 = 360 * MOTION_HEADING_PER_DEG - 1;
+
+/// Instantiates a VirtioInputConfig object with the default configuration for motion sensors, as
+/// evdev describes them: one device marked INPUT_PROP_ACCELEROMETER with the acceleration on
+/// ABS_X/Y/Z, the angular velocity on ABS_RX/RY/RZ and MSC_TIMESTAMP, in the frame of the device's
+/// screen (X right, Y up, Z out of it). The acceleration is the gravity vector, as Linux desktops
+/// read it (iio-sensor-proxy: Y negative is "normal", X positive "left-up", 1 g about 256): upright
+/// and at rest, Y reads -1 g. The angular velocity is counter-clockwise positive about each axis.
+/// The same as devices/tests/data/input/example_custom_motion_sensor_config.json.
+///
+/// With `magnetometer`, also the magnetic field and heading (MOTION_MAGN_FIRST_AXIS,
+/// MOTION_HEADING_AXIS), in the same frame.
+pub fn new_motion_config(idx: u32, name: Option<&str>, magnetometer: bool) -> VirtioInputConfig {
+    let name = name
+        .map(str::to_owned)
+        .unwrap_or(format!("Crosvm Virtio Motion Sensors {idx}"));
+    VirtioInputConfig::new(
+        virtio_input_device_ids::new(0, 0, 0, 0),
+        name,
+        format!("virtio-motion-sensors-{idx}"),
+        virtio_input_bitmap::from_bits(&[INPUT_PROP_ACCELEROMETER]),
+        default_motion_events(magnetometer),
+        default_motion_absinfo(magnetometer),
+    )
+}
+
+fn default_motion_events(magnetometer: bool) -> BTreeMap<u16, virtio_input_bitmap> {
+    let mut supported_events: BTreeMap<u16, virtio_input_bitmap> = BTreeMap::new();
+    let mut axes = vec![ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ];
+    if magnetometer {
+        axes.extend([
+            MOTION_MAGN_FIRST_AXIS,
+            MOTION_MAGN_FIRST_AXIS + 1,
+            MOTION_MAGN_FIRST_AXIS + 2,
+            MOTION_HEADING_AXIS,
+        ]);
+    }
+    supported_events.insert(EV_ABS, virtio_input_bitmap::from_bits(&axes));
+    supported_events.insert(EV_MSC, virtio_input_bitmap::from_bits(&[MSC_TIMESTAMP]));
+    supported_events
+}
+
+fn default_motion_absinfo(magnetometer: bool) -> BTreeMap<u16, virtio_input_absinfo> {
+    let accel = virtio_input_absinfo::new(-MOTION_ACCEL_MAX as u32, MOTION_ACCEL_MAX as u32, 0, 0)
+        .with_res(MOTION_ACCEL_PER_G as u32);
+    let gyro =
+        virtio_input_absinfo::new(-(MOTION_GYRO_MAX + 1) as u32, MOTION_GYRO_MAX as u32, 0, 0)
+            .with_res(MOTION_GYRO_PER_DEG_S as u32);
+    let mut absinfo: BTreeMap<u16, virtio_input_absinfo> = BTreeMap::new();
+    for axis in [ABS_X, ABS_Y, ABS_Z] {
+        absinfo.insert(axis, accel);
+    }
+    for axis in [ABS_RX, ABS_RY, ABS_RZ] {
+        absinfo.insert(axis, gyro);
+    }
+    if magnetometer {
+        let magn =
+            virtio_input_absinfo::new(-(MOTION_MAGN_MAX + 1) as u32, MOTION_MAGN_MAX as u32, 0, 0)
+                .with_res(MOTION_MAGN_PER_UT as u32);
+        for axis in MOTION_MAGN_FIRST_AXIS..MOTION_MAGN_FIRST_AXIS + 3 {
+            absinfo.insert(axis, magn);
+        }
+        absinfo.insert(
+            MOTION_HEADING_AXIS,
+            virtio_input_absinfo::new(0, MOTION_HEADING_MAX as u32, 0, 0)
+                .with_res(MOTION_HEADING_PER_DEG as u32),
+        );
+    }
+    absinfo
+}
+
+/// The pen's pressure range (12 bits, as most pen digitizers report it), its distance range above
+/// the surface, and its tilt bound in degrees with the resolution evdev wants for tilt: units per
+/// radian (180 / pi rounded, so one unit is one degree).
+pub const STYLUS_PRESSURE_MAX: u32 = 4095;
+pub const STYLUS_DISTANCE_MAX: u32 = 255;
+pub const STYLUS_TILT_MAX: i32 = 90;
+pub const STYLUS_TILT_PER_RADIAN: u32 = 57;
+
+/// Instantiates a VirtioInputConfig object with the default configuration for a pen over one
+/// output, as evdev describes a pen tablet (Linux's wacom and hid-multitouch pens, libinput's
+/// tablet tool): INPUT_PROP_DIRECT; BTN_TOOL_PEN or BTN_TOOL_RUBBER held while that end is in
+/// range, BTN_TOUCH while it touches, BTN_STYLUS and BTN_STYLUS2 for the barrel buttons; ABS_X/Y,
+/// ABS_PRESSURE, ABS_DISTANCE and ABS_TILT_X/Y (degrees from the normal, positive towards +X and
+/// +Y).
+pub fn new_stylus_config(
+    idx: u32,
+    width: u32,
+    height: u32,
+    name: Option<&str>,
+) -> VirtioInputConfig {
+    let name = name
+        .map(str::to_owned)
+        .unwrap_or(format!("Crosvm Virtio Stylus {idx}"));
+    VirtioInputConfig::new(
+        virtio_input_device_ids::new(0, 0, 0, 0),
+        name,
+        format!("virtio-stylus-{idx}"),
+        virtio_input_bitmap::from_bits(&[INPUT_PROP_DIRECT]),
+        default_stylus_events(),
+        default_stylus_absinfo(width, height),
+    )
+}
+
+fn default_stylus_events() -> BTreeMap<u16, virtio_input_bitmap> {
+    let mut supported_events: BTreeMap<u16, virtio_input_bitmap> = BTreeMap::new();
+    supported_events.insert(
+        EV_KEY,
+        virtio_input_bitmap::from_bits(&[
+            BTN_TOOL_PEN,
+            BTN_TOOL_RUBBER,
+            BTN_TOUCH,
+            BTN_STYLUS,
+            BTN_STYLUS2,
+        ]),
+    );
+    supported_events.insert(
+        EV_ABS,
+        virtio_input_bitmap::from_bits(&[
+            ABS_X,
+            ABS_Y,
+            ABS_PRESSURE,
+            ABS_DISTANCE,
+            ABS_TILT_X,
+            ABS_TILT_Y,
+        ]),
+    );
+    supported_events
+}
+
+fn default_stylus_absinfo(width: u32, height: u32) -> BTreeMap<u16, virtio_input_absinfo> {
+    let tilt = virtio_input_absinfo::new(-STYLUS_TILT_MAX as u32, STYLUS_TILT_MAX as u32, 0, 0)
+        .with_res(STYLUS_TILT_PER_RADIAN);
+    let mut absinfo: BTreeMap<u16, virtio_input_absinfo> = BTreeMap::new();
+    absinfo.insert(ABS_X, virtio_input_absinfo::new(0, width, 0, 0));
+    absinfo.insert(ABS_Y, virtio_input_absinfo::new(0, height, 0, 0));
+    absinfo.insert(
+        ABS_PRESSURE,
+        virtio_input_absinfo::new(0, STYLUS_PRESSURE_MAX, 0, 0),
+    );
+    absinfo.insert(
+        ABS_DISTANCE,
+        virtio_input_absinfo::new(0, STYLUS_DISTANCE_MAX, 0, 0),
+    );
+    absinfo.insert(ABS_TILT_X, tilt);
+    absinfo.insert(ABS_TILT_Y, tilt);
+    absinfo
 }
 
 /// Instantiates a VirtioInputConfig object with the default configuration for a touchscreen (no

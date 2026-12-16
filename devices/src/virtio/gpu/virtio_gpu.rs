@@ -18,6 +18,7 @@ use anyhow::Context;
 use data_model::Le32;
 use base::error;
 use base::info;
+use base::warn;
 use base::linux::MemoryMappingBuilderUnix;
 use base::FromRawDescriptor;
 use base::MappedRegion;
@@ -35,7 +36,6 @@ use rutabaga_gfx::ResourceCreate3D;
 use rutabaga_gfx::ResourceCreateBlob;
 use rutabaga_gfx::Rutabaga;
 use rutabaga_gfx::RutabagaDescriptor;
-#[cfg(windows)]
 use rutabaga_gfx::RutabagaError;
 use rutabaga_gfx::RutabagaFence;
 use rutabaga_gfx::RutabagaFromRawDescriptor;
@@ -104,7 +104,12 @@ const POOL_SCANOUT_DMABUF_MIN_SIZE: u64 = 512 * 1024;
 fn is_single_plane_8888_rgb(format: u32) -> bool {
     matches!(
         format,
-        DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 | DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888
+        DRM_FORMAT_XRGB8888
+            | DRM_FORMAT_ARGB8888
+            | DRM_FORMAT_XBGR8888
+            | DRM_FORMAT_ABGR8888
+            // Also single-plane RGB, 8 bytes a pixel; the display's blit converts it.
+            | DRM_FORMAT_ABGR16161616F
     )
 }
 
@@ -211,11 +216,19 @@ fn to_safe_descriptor(r: RutabagaDescriptor) -> SafeDescriptor {
     unsafe { SafeDescriptor::from_raw_descriptor(r.into_raw_descriptor()) }
 }
 
+/// How many presents a resource stays on the CPU copy after its import failed before the import is
+/// tried again. A refusal is not always the resource's own: before the display's window exists
+/// (the console not yet attached at boot) every import fails, and the compositor's framebuffers
+/// that failed then stayed on the CPU copy for the rest of the boot (two frames in three on a
+/// guest that cycles three). One retry per this many presents costs next to nothing.
+const DISPLAY_IMPORT_RETRY_PRESENTS: u32 = 120;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DisplayImportState {
     Unknown,
     Imported { import_id: u32, surface_id: u32 },
-    CpuFallback,
+    /// Presented by CPU copy; `retry_in` presents later the import is tried again.
+    CpuFallback { retry_in: u32 },
 }
 
 struct VirtioGpuResource {
@@ -662,7 +675,9 @@ impl VirtioGpuScanout {
                         strace!("flush.flip_to.fail");
                         resource.transition_display_import(
                             &mut display.borrow_mut(),
-                            DisplayImportState::CpuFallback,
+                            DisplayImportState::CpuFallback {
+                                retry_in: DISPLAY_IMPORT_RETRY_PRESENTS,
+                            },
                         );
                     }
                 }
@@ -923,6 +938,18 @@ impl VirtioGpuScanout {
         let readback: VirtioGpuResult = (|| {
             let packed_stride = self.width as usize * 4;
             let fb_stride = fb.stride() as usize;
+            if gpu_diag_enabled() {
+                base::warn!(
+                    "DISPLAY-COPY res={} dims={}x{} fourcc=0x{:x} packed_stride={} fb_stride={} fb_size={}",
+                    resource.resource_id,
+                    self.width,
+                    self.height,
+                    transfer_fourcc,
+                    packed_stride,
+                    fb_stride,
+                    fb.as_volatile_slice().size(),
+                );
+            }
             if fb_stride == packed_stride && fb.can_copy_direct_from(transfer_fourcc) {
                 let mut transfer = Transfer3D::new_2d(0, 0, self.width, self.height, 0);
                 transfer.stride = fb.stride();
@@ -993,21 +1020,31 @@ impl VirtioGpuScanout {
                     DisplayImportState::Unknown,
                 );
             }
-            DisplayImportState::CpuFallback => return None,
-            DisplayImportState::Unknown => {}
+            DisplayImportState::CpuFallback { retry_in } if retry_in > 0 => {
+                resource.display_import_state = DisplayImportState::CpuFallback {
+                    retry_in: retry_in - 1,
+                };
+                return None;
+            }
+            DisplayImportState::CpuFallback { .. } | DisplayImportState::Unknown => {}
         }
 
+        let fallback = DisplayImportState::CpuFallback {
+            retry_in: DISPLAY_IMPORT_RETRY_PRESENTS,
+        };
         if !display.borrow_mut().is_dmabuf_import_supported() {
             note_no_import("display backend has no dmabuf import");
-            resource.display_import_state = DisplayImportState::CpuFallback;
+            resource.display_import_state = fallback;
             return None;
         }
 
-        // A resource that failed once will fail the same way every present. Cache the verdict
-        // instead of paying an export + query + refused import per frame on top of the copy.
+        // A resource that failed usually fails the same way on the next present. Cache the verdict
+        // instead of paying an export + query + refused import per frame on top of the copy, but
+        // only for DISPLAY_IMPORT_RETRY_PRESENTS presents: the refusal may have been the display's
+        // (no window yet), not the resource's.
         let imported = Self::try_import_resource_to_display(display, surface_id, resource, rutabaga);
         if imported.is_none() {
-            resource.display_import_state = DisplayImportState::CpuFallback;
+            resource.display_import_state = fallback;
         }
         imported
     }
@@ -1847,6 +1884,10 @@ impl VirtioGpu {
     /// Gets rutabaga's capset information associated with `index`.
     pub fn get_capset_info(&self, index: u32) -> VirtioGpuResult {
         if let Ok((capset_id, version, size)) = self.rutabaga.get_capset_info(index) {
+            info!(
+                "GPU GET_CAPSET_INFO index={} id={} version={} size={}",
+                index, capset_id, version, size
+            );
             Ok(OkCapsetInfo {
                 capset_id,
                 version,
@@ -1870,6 +1911,12 @@ impl VirtioGpu {
     /// Gets a capset from rutabaga.
     pub fn get_capset(&self, capset_id: u32, version: u32) -> VirtioGpuResult {
         let capset = self.rutabaga.get_capset(capset_id, version)?;
+        info!(
+            "GPU GET_CAPSET id={} version={} payload_len={}",
+            capset_id,
+            version,
+            capset.len()
+        );
         Ok(OkCapset(capset))
     }
 
@@ -1902,8 +1949,24 @@ impl VirtioGpu {
         resource_id: u32,
         resource_create_3d: ResourceCreate3D,
     ) -> VirtioGpuResult {
-        self.rutabaga
-            .resource_create_3d(resource_id, resource_create_3d)?;
+        if let Err(error) = self.rutabaga.resource_create_3d(resource_id, resource_create_3d) {
+            error!(
+                "GPU RESOURCE_CREATE_3D renderer failure id={} target={} format={} bind=0x{:08x} dims={}x{}x{} array={} last={} samples={} flags=0x{:08x} error={:?}",
+                resource_id,
+                resource_create_3d.target,
+                resource_create_3d.format,
+                resource_create_3d.bind,
+                resource_create_3d.width,
+                resource_create_3d.height,
+                resource_create_3d.depth,
+                resource_create_3d.array_size,
+                resource_create_3d.last_level,
+                resource_create_3d.nr_samples,
+                resource_create_3d.flags,
+                error,
+            );
+            return Err(error.into());
+        }
 
         let resource = VirtioGpuResource::new(
             resource_id,
@@ -1932,7 +1995,23 @@ impl VirtioGpu {
             .ok_or(ErrInvalidResourceId)?;
 
         let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
-        self.rutabaga.attach_backing(resource_id, rutabaga_iovecs)?;
+        let retry_iovecs = rutabaga_iovecs.clone();
+        match self.rutabaga.attach_backing(resource_id, rutabaga_iovecs) {
+            Ok(()) => {}
+            // The Windows KMD can race its bootstrap scanout backing with the
+            // dxgkrnl MDL backing. The KMD sends a detach first, but a delayed
+            // bootstrap attach can still reach the renderer in between. Replace
+            // that stale backing and retry only virglrenderer's EINVAL result.
+            Err(RutabagaError::ComponentError(libc::EINVAL)) => {
+                warn!(
+                    "GPU RESOURCE_ATTACH_BACKING replacing stale backing id={}",
+                    resource_id
+                );
+                self.rutabaga.detach_backing(resource_id)?;
+                self.rutabaga.attach_backing(resource_id, retry_iovecs)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
         resource.backing_iovecs = Some(vecs);
         Ok(OkNoData)
     }
@@ -1944,8 +2023,13 @@ impl VirtioGpu {
             .get_mut(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
 
+        let had_backing = resource.backing_iovecs.is_some();
         self.rutabaga.detach_backing(resource_id)?;
         resource.backing_iovecs = None;
+        info!(
+            "GPU detach_backing released id={} had_backing={}",
+            resource_id, had_backing
+        );
         Ok(OkNoData)
     }
 
@@ -2100,13 +2184,10 @@ impl VirtioGpu {
                 }
             }
 
-            // HOST3D_GUEST means both storages: the renderer's context produces the host object
-            // AND the guest supplies the pages. virglrenderer enforces the second half -- it
-            // rejects the blob if the iovecs do not cover its size -- so a guest-allocated blob
-            // on that path needs the iovecs as well as the dma-buf, not one or the other. The
-            // udmabuf above is what the GPU ends up bound to; these are what makes the resource
-            // legal to create in the first place.
-            if resource_create_blob.blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST {
+            // Both GUEST scanout blobs and HOST3D_GUEST renderer objects supply guest pages.
+            // virglrenderer requires the iovecs to cover their size even when udmabuf already
+            // wraps those same pages for display/KGSL import.
+            if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
                 let iovs = match sglist_to_rutabaga_iovecs(&vecs[..], mem) {
                     Ok(iovs) => iovs,
                     Err(_) => {
@@ -2187,6 +2268,12 @@ impl VirtioGpu {
                 // A 2 GiB pool keeps the offset within u32.
                 pool_offset: Some(pool_offset as u32),
             });
+        }
+
+        // virtio-mmio currently has no shared-memory aperture. Reject unsupported host-visible
+        // mappings before exporting/mapping the resource; pool mappings above need no mapper.
+        if self.mapper.lock().is_none() {
+            return Err(ErrUnspec);
         }
 
         let resource = self
@@ -2305,7 +2392,7 @@ impl VirtioGpu {
             .mapper
             .lock()
             .as_mut()
-            .expect("No backend request connection found")
+            .ok_or(ErrUnspec)?
             .add_mapping_blob(source.unwrap(), offset, prot, cache, VmAccept::Sync)
         {
             Ok(_) => (),
@@ -2365,7 +2452,7 @@ impl VirtioGpu {
         self.mapper
             .lock()
             .as_mut()
-            .expect("No backend request connection found")
+            .ok_or(ErrUnspec)?
             .remove_mapping(shmem_offset)
             .map_err(|_| ErrUnspec)?;
         resource.shmem_offset = None;
@@ -2515,7 +2602,10 @@ impl VirtioGpu {
                     scanout.create_surface(
                         &self.display,
                         Some(scanout_parent_surface_id),
-                        scanout_rect,
+                        Some(virtio_gpu_rect {
+                            x: 0.into(), y: 0.into(),
+                            width: resource.width.into(), height: resource.height.into(),
+                        }),
                     )?;
                     // The parenting just happened (or was already in force -- create_surface is a
                     // no-op when the parent is unchanged); record which scanout it was against.

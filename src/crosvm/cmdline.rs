@@ -97,6 +97,8 @@ use crate::crosvm::config::parse_vhost_user_fs_option;
 #[cfg(feature = "android_display")]
 use crate::crosvm::config::AndroidDisplayServiceConfig;
 use crate::crosvm::config::BatteryConfig;
+#[cfg(all(unix, feature = "media"))]
+use crate::crosvm::config::MediaDeviceConfig;
 use crate::crosvm::config::PreAllocConfig;
 use crate::crosvm::config::CpuOptions;
 use crate::crosvm::config::DtboOption;
@@ -112,6 +114,8 @@ use crate::crosvm::config::VhostUserFsOption;
 use crate::crosvm::config::VhostUserOption;
 #[cfg(feature = "vnc")]
 use crate::crosvm::config::VncConfig;
+#[cfg(feature = "webrtc")]
+use crate::crosvm::config::WebrtcConfig;
 #[cfg(feature = "plugin")]
 use crate::crosvm::plugin::parse_plugin_mount_option;
 #[cfg(feature = "plugin")]
@@ -590,6 +594,8 @@ pub enum CrossPlatformDevicesCommands {
     Block(device::BlockOptions),
     #[cfg(feature = "gpu")]
     Gpu(device::GpuOptions),
+    #[cfg(all(unix, feature = "media"))]
+    Media(device::MediaOptions),
     #[cfg(feature = "net")]
     Net(device::NetOptions),
     #[cfg(feature = "audio")]
@@ -919,6 +925,17 @@ fn vnc_server_from_str(s: &str) -> Result<VncConfig, String> {
     from_key_values(s)
 }
 
+/// Parse a WebRTC endpoint configuration string in key=value format.
+#[cfg(feature = "webrtc")]
+fn webrtc_server_from_str(s: &str) -> Result<WebrtcConfig, String> {
+    from_key_values(s)
+}
+
+#[cfg(feature = "kms_display")]
+fn kms_display_from_str(s: &str) -> Result<crate::crosvm::config::KmsDisplayConfig, String> {
+    serde_keyvalue::from_key_values(s).map_err(|e| e.to_string())
+}
+
 /// Parse an Android display service option. `name` is the first field of the struct, so a bare
 /// service name parses as `name=<that>` and the older form of this option keeps working unchanged.
 #[cfg(feature = "android_display")]
@@ -979,6 +996,7 @@ fn android_display_service_from_str(s: &str) -> Result<AndroidDisplayServiceConf
 #[argh(subcommand, name = "run", description = "Start a new crosvm instance")]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RunCommand {
+
     #[cfg(all(target_arch = "x86_64", unix))]
     #[argh(switch)]
     #[serde(default)]
@@ -1629,12 +1647,15 @@ pub struct RunCommand {
     ///     absolute-mouse[path=PATH,width=W,height=H,name=N]
     ///     evdev[path=PATH]
     ///     keyboard[path=PATH,name=N]
+    ///     motion[path=PATH,host-sensors=BOOL,magnetometer=BOOL,name=N]
     ///     mouse[path=PATH]
     ///     multi-touch[path=PATH,width=W,height=H,name=N]
     ///     rotary[path=PATH]
     ///     single-touch[path=PATH,width=W,height=H,name=N]
+    ///     stylus[path=PATH,width=W,height=H,name=N]
     ///     switches[path=PATH]
-    ///     trackpad[path=PATH,width=W,height=H,name=N]
+    ///     trackpad[path=PATH,width=W,height=H,name=N,contacts=C,res=R,touch-size=BOOL]
+    ///     vibrator[path=PATH,name=N]
     ///     multi-touch-trackpad[path=PATH,width=W,height=H,name=N]
     /// See <https://crosvm.dev/book/devices/input.html> for more
     /// information.
@@ -1669,6 +1690,13 @@ pub struct RunCommand {
     #[merge(strategy = append)]
     /// path to a socket from where to read keyboard input events and write status updates to
     pub keyboard: Vec<PathBuf>,
+
+    #[cfg(feature = "kms_display")]
+    #[argh(option, from_str_fn(kms_display_from_str))]
+    #[serde(default)]
+    #[merge(strategy = overwrite_option)]
+    /// direct SDE command-mode scanout: card=PATH,screen=gpu-0,takeover=display|external[,planes=split|single]
+    pub kms_display: Option<crate::crosvm::config::KmsDisplayConfig>,
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[argh(option, arg_name = "PATH")]
@@ -1706,6 +1734,14 @@ pub struct RunCommand {
     #[merge(strategy = overwrite_option)]
     /// MAC address for VM
     pub mac_address: Option<net_util::MacAddress>,
+
+    #[argh(option, arg_name = "N")]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// give PCI devices MSI/MSI-X on N GIC MBI SPIs (aarch64 Gunyah only): a GICv2m-style doorbell
+    /// frame, `mbi-ranges`/`mbi-alias` on the GIC node, `msi-parent` on the PCI node. Each enabled
+    /// MSI-X vector takes one SPI; when they run out the guest falls back to fewer vectors or INTx.
+    pub mbi_spis: Option<u32>,
 
     #[cfg(all(unix, feature = "media", feature = "video-decoder"))]
     #[argh(option, arg_name = "[backend]")]
@@ -2048,19 +2084,28 @@ pub struct RunCommand {
     ///       (default: "0 <current egid> 1")
     pub pmem_ext2: Vec<PmemExt2Option>,
 
-    #[argh(option, arg_name = "gfx-host-mb=MB,gpu-guest-mb=MB,gpu-guest-prealloc-mb=MB,gpu-guest-step-mb=MB,gpu-guest-max-grants=N,drm-host-mb=MB")]
+    #[argh(option, arg_name = "gfx-host-mb=MB,gpu-guest-mb=MB,gpu-guest-prealloc-mb=MB,gpu-guest-step-mb=MB,gpu-guest-max-grants=N,drm-host-mb=MB,venus-host-mb=MB,media-host-mb=MB,media-guest-mb=MB,test-pool-mb=MB,test-pool-prealloc-mb=MB,test-pool-step-mb=MB")]
     #[serde(skip)]
-    #[merge(strategy = overwrite_option)]
-    /// host-owned pre-allocated GPU pool sizes (MB). Boot-blessed regions the in-process renderer
-    /// sub-allocates host-visible blobs from (no runtime per-blob SHARE). crosvm exports these to
-    /// the renderer as NCTX_GFX_POOL_MB env, so the user no longer hand-exports them. Possible keys:
+    #[merge(strategy = append)]
+    /// pre-allocated pool sizes (MB). May be given more than once: the keys add up, a repeated
+    /// one takes the last value. Boot-blessed regions laid out above guest RAM and SHARE'd
+    /// rather than lent, so host and guest reach the same pages without a runtime SHARE per
+    /// buffer. crosvm exports these to the consumer as NCTX_* env before anything reads the
+    /// memory layout, so the user no longer hand-exports them. A key that is absent means that
+    /// pool is not created at all. Possible keys:
     ///     gfx-host-mb=<MB>  - gfxstream host-visible pool size (default 0 = gfx pre-alloc disabled)
     ///     gpu-guest-mb=<MB> - guest-alloc pool size, shared by both renderers (0 = off)
     ///     gpu-guest-prealloc-mb=<MB> - boot-SHARE'd floor; defaults to gpu-guest-mb
     ///     gpu-guest-step-mb=<MB> - runtime grow/reclaim granularity (0 = fully pre-shared)
     ///     gpu-guest-max-grants=<N> - per-pool live runtime grant cap (0 = no local cap)
     ///     drm-host-mb=<MB>  - drm2kgsl host arena size (0 = drm2kgsl runtime-share)
-    pub pre_alloc: Option<PreAllocConfig>,
+    ///     venus-host-mb=<MB> - venus (vkr) transport pool size (0 = per-blob runtime SHARE)
+    ///     media-host-mb=<MB> - virtio-media host-owned buffer pool (0 = per-buffer memfd + BAR)
+    ///     media-guest-mb=<MB> - virtio-media guest-owned buffer pool (0 = guest allocates from RAM)
+    ///     test-pool-mb=<MB> - growable TEST pool window; nothing but the test driver uses it
+    ///     test-pool-prealloc-mb=<MB> - its boot-SHARE'd floor; defaults to the whole window
+    ///     test-pool-step-mb=<MB> - its grant granularity (0 = fully pre-shared, does not grow)
+    pub pre_alloc: Vec<PreAllocConfig>,
 
     #[argh(switch)]
     #[serde(skip)]
@@ -2816,6 +2861,124 @@ pub struct RunCommand {
     /// with the driver in upstream linux
     pub virt_cpufreq_upstream: Option<bool>,
 
+    #[cfg(all(unix, feature = "media"))]
+    #[argh(
+        option,
+        arg_name = "kind=KIND[,card=NAME][,camera_id=ID][,role=ROLE][,allow_sw=BOOL][,uid=N][,gid=N]"
+    )]
+    #[serde(default)]
+    #[merge(strategy = append)]
+    /// add a virtio-media (V4L2) device. May be given more than
+    /// once. On gunyah every such device serves its MMAP buffers
+    /// out of the media_host pool and refuses to start without
+    /// `--pre-alloc media-host-mb`; elsewhere it falls back to a
+    /// PCI shared-memory BAR when there is no pool. The gunyah
+    /// requirement holds even with the guest driver's
+    /// driver_owned_queues=all, which never maps a host buffer:
+    /// the device must still be able to serve one the moment the
+    /// guest asks, and the only place it can put one there is the
+    /// pool. All the devices in a VM share the one pool.
+    /// Possible key values:
+    ///     kind=(simple,loopback,camera,decoder,encoder) - What
+    ///         the device is. simple is the fixed-pattern capture
+    ///         device --simple-media-device makes; loopback is a
+    ///         memory-to-memory device copying every OUTPUT buffer
+    ///         into a CAPTURE buffer, for testing guest-owned and
+    ///         host-owned buffers together. camera is a host
+    ///         camera over the Camera2 NDK and needs uid=;
+    ///         decoder and encoder are a stateful V4L2 decoder
+    ///         and encoder over the host's MediaCodec hardware
+    ///         codecs and need uid= too.
+    ///     card=NAME - V4L2 card name shown to the guest (31
+    ///         bytes at most).
+    ///     camera_id=ID - Host camera to expose (camera).
+    ///     role=(main,aux) - Camera role (camera).
+    ///     allow_sw=(true,false) - Offer the host's software
+    ///         codecs too, not only hardware ones (decoder,
+    ///         encoder; AV1 encoding only with it). Default
+    ///         false.
+    ///     backend=(mediacodec,auto,msm-vidc) - What decodes
+    ///         (decoder). mediacodec, the default, is the
+    ///         platform's codec service. msm-vidc is the host's
+    ///         msm_vidc V4L2 decoder writing straight into guest
+    ///         buffers, with MediaCodec where it cannot: the
+    ///         guest must lend buffers of its own memory, and
+    ///         10-bit streams come out as P010. auto uses the
+    ///         direct driver the host has for the sessions that
+    ///         ask for decode order, MediaCodec for the rest.
+    ///     vidc=(true,false) - The old spelling of
+    ///         backend=msm-vidc. Default false.
+    ///     uid=INT - Run the backend in its own process under
+    ///         this host uid, as --virtio-snd does. Any kind
+    ///         may use it; camera, decoder and encoder require
+    ///         it, because the camera and codec services refuse
+    ///         uid 0.
+    ///     gid=INT - Group for that process. Defaults to uid.
+    pub virtio_media: Vec<MediaDeviceConfig>,
+
+    #[argh(option, arg_name = "PATH[,key=value[,key=value[,...]]]")]
+    #[serde(default)]
+    #[merge(strategy = append)]
+    /// a block device on the virtio-mmio transport instead of virtio-pci, for a guest that has a
+    /// virtio-mmio driver but no PCI host driver (aarch64 only). Same keys as --block; each device
+    /// gets one page of MMIO and one SPI, and a "virtio,mmio" device tree node.
+    virtio_mmio_block: Vec<DiskOptionWithId>,
+
+    #[argh(switch)]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// put the virtio-console devices (--serial hardware=virtio-console) on the virtio-mmio
+    /// transport instead of virtio-pci (aarch64 only), after the virtio-mmio media devices, for a
+    /// guest that has a virtio-mmio driver but no PCI host driver. A named port keeps its
+    /// multiport device; only the transport differs.
+    virtio_mmio_console: Option<bool>,
+
+    #[argh(switch)]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// signal the virtio-mmio devices on edge SPIs instead of level SPIs (aarch64 only): every
+    /// interrupt is a new edge and nothing is resampled. Gunyah loses level irqfd interrupts to a
+    /// vCPU in WFI; the guest must take the edge type from the device tree.
+    virtio_mmio_edge_irq: Option<bool>,
+
+    #[argh(switch)]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// put the --gpu device on virtio-mmio instead of virtio-pci (aarch64 only), after the
+    /// virtio-mmio net devices. Blob mappings require a pre-shared pool; MMIO has no SHM aperture.
+    virtio_mmio_gpu: Option<bool>,
+
+    #[argh(switch)]
+    #[serde(skip)] // TODO(b/255223604)
+    #[merge(strategy = overwrite_option)]
+    /// put the --input devices on the virtio-mmio transport instead of virtio-pci (aarch64 only),
+    /// after the --virtio-mmio-block devices and in their command line order
+    virtio_mmio_input: Option<bool>,
+
+    #[argh(switch)]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// put the --virtio-media devices on the virtio-mmio transport instead of virtio-pci (aarch64
+    /// only), after the virtio-mmio sound cards, for a guest that has a virtio-mmio driver but no
+    /// PCI host driver. A device with a uid keeps its helper process and takes its MMAP buffers
+    /// from the media_host pool (--pre-alloc media-host-mb), as on PCI.
+    virtio_mmio_media: Option<bool>,
+
+    #[argh(switch)]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// put the --net devices on the virtio-mmio transport instead of virtio-pci (aarch64 only), after
+    /// the virtio-mmio input devices, for a guest that has a virtio-mmio driver but no PCI host driver
+    virtio_mmio_net: Option<bool>,
+
+    #[argh(switch)]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// put the --virtio-snd devices on the virtio-mmio transport instead of virtio-pci (aarch64
+    /// only), after the virtio-mmio GPU, for a guest that has a virtio-mmio driver but no PCI host
+    /// driver. A card with a uid keeps its helper process; only the transport differs.
+    virtio_mmio_snd: Option<bool>,
+
     #[cfg(feature = "audio")]
     #[argh(
         option,
@@ -2936,6 +3099,39 @@ pub struct RunCommand {
     /// path to the Wayland socket to use. The unnamed one is used for displaying virtual screens.
     /// Named ones are only for IPC
     pub wayland_sock: Vec<(String, PathBuf)>,
+
+    #[cfg(feature = "webrtc")]
+    #[argh(option, arg_name = "CONFIG", from_str_fn(webrtc_server_from_str))]
+    #[serde(skip)]
+    #[merge(strategy = append)]
+    /// serve a screen to browsers over WebRTC, hardware-encoded.
+    /// May be given once per screen; a screen takes at most one
+    /// exporter (VNC, WebRTC or the Android display service).
+    ///     host=HOST - address the viewer page and signalling
+    ///         listen on (default 0.0.0.0).
+    ///     port=PORT - plain-HTTP port for both (default 8080).
+    ///     token=TOKEN - required as ?token= by the signalling
+    ///         endpoints; open the page with the same ?token=.
+    ///     stun=[URL,..] - STUN servers for ICE, e.g.
+    ///         stun:stun.l.google.com:19302. Default none (LAN).
+    ///     view-only=BOOL - as for --vnc-server.
+    ///     screen=SCREEN - "gpu-0" or "simplefb", as for
+    ///         --vnc-server.
+    ///     transport-cap=CAP - "auto" (default), "cpu" or
+    ///         "gpu-hw"; "gpu" is refused (it forbids the encoder).
+    ///     codec=CODEC - "auto" (default): H.265 when every viewer
+    ///         can decode it, else H.264; "h264": H.264 only.
+    ///     bitrate=KBPS - encoder bitrate in kbit/s (500..=100000):
+    ///         fixed, and the most a viewer's REMB estimate can
+    ///         lower it from. Default: from the screen size,
+    ///         about 6200 for 1080p.
+    ///     adapt=BOOL - follow the viewers' REMB bandwidth estimate
+    ///         down from bitrate (default true); false holds the
+    ///         rate fixed.
+    /// Examples:
+    ///   --webrtc-server port=8080
+    ///   --webrtc-server port=8081,screen=simplefb,token=secret
+    pub webrtc_server: Vec<WebrtcConfig>,
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[argh(option, arg_name = "DISPLAY")]
@@ -3104,6 +3300,7 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.delay_rt = cmd.delay_rt.unwrap_or_default();
 
         let mem = cmd.mem.unwrap_or_default();
+        cfg.mbi_spis = cmd.mbi_spis;
         cfg.memory = mem.size;
 
         #[cfg(target_arch = "aarch64")]
@@ -3237,9 +3434,21 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.disks = disks.into_iter().map(|d| d.disk_option).collect();
 
         cfg.scsis = cmd.scsi_block;
+        cfg.virtio_mmio_disks = cmd
+            .virtio_mmio_block
+            .into_iter()
+            .map(|d| d.disk_option)
+            .collect();
+        cfg.virtio_mmio_input = cmd.virtio_mmio_input.unwrap_or_default();
+        cfg.virtio_mmio_net = cmd.virtio_mmio_net.unwrap_or_default();
+        cfg.virtio_mmio_edge_irq = cmd.virtio_mmio_edge_irq.unwrap_or_default();
+        cfg.virtio_mmio_gpu = cmd.virtio_mmio_gpu.unwrap_or_default();
+        cfg.virtio_mmio_snd = cmd.virtio_mmio_snd.unwrap_or_default();
+        cfg.virtio_mmio_media = cmd.virtio_mmio_media.unwrap_or_default();
+        cfg.virtio_mmio_console = cmd.virtio_mmio_console.unwrap_or_default();
 
         cfg.pmems = cmd.pmem;
-        cfg.pre_alloc = cmd.pre_alloc;
+        cfg.pre_alloc = cmd.pre_alloc.into_iter().reduce(PreAllocConfig::merge);
 
         if !cmd.pmem_device.is_empty() || !cmd.rw_pmem_device.is_empty() {
             log::warn!(
@@ -3505,6 +3714,10 @@ impl TryFrom<RunCommand> for super::config::Config {
                             width: trackpad.width,
                             height: trackpad.height,
                             name: trackpad.name,
+                            contacts: None,
+                            res: None,
+                            touch_size: None,
+                            haptics: None,
                         }),
                 );
         }
@@ -3550,7 +3763,11 @@ impl TryFrom<RunCommand> for super::config::Config {
             cfg.virtio_input.extend(
                 cmd.evdev
                     .into_iter()
-                    .map(|path| InputDeviceOption::Evdev { path }),
+                    .map(|path| InputDeviceOption::Evdev {
+                        path,
+                        width_mm: None,
+                        height_mm: None,
+                    }),
             );
         }
 
@@ -3647,6 +3864,9 @@ impl TryFrom<RunCommand> for super::config::Config {
             }
         }
 
+        #[cfg(feature = "kms_display")]
+        { cfg.kms_display = cmd.kms_display; }
+
         // Exporters bind to screens, and a screen can come from the GPU device or from simplefb,
         // so these no longer live inside the `gpu` block that used to decide whether to keep them.
         // Every entry is carried through as given; whether the screen it names exists is settled
@@ -3670,6 +3890,11 @@ impl TryFrom<RunCommand> for super::config::Config {
             // The flags themselves still work for whoever passes them: they are the X11 display
             // window's, and that path is untouched.
             cfg.vnc_server = cmd.vnc_server;
+        }
+
+        #[cfg(feature = "webrtc")]
+        {
+            cfg.webrtc_server = cmd.webrtc_server;
         }
 
         #[cfg(all(unix, feature = "net"))]
@@ -4001,6 +4226,11 @@ impl TryFrom<RunCommand> for super::config::Config {
         {
             cfg.v4l2_proxy = cmd.v4l2_proxy;
             cfg.simple_media_device = cmd.simple_media_device.unwrap_or_default();
+        }
+
+        #[cfg(all(unix, feature = "media"))]
+        {
+            cfg.virtio_media = cmd.virtio_media;
         }
 
         #[cfg(all(unix, feature = "media", feature = "video-decoder"))]
