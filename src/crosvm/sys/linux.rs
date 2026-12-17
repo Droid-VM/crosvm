@@ -5144,6 +5144,29 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                             continue;
                         }
 
+                        // Unprivileged vhost-user helpers (`snd helper`, `media helper`) are
+                        // non-fatal: `VhostUserFrontend` unwinds its worker cleanly on disconnect,
+                        // so a helper crash or Android LMK SIGKILL must degrade that device rather
+                        // than terminating the whole VM.
+                        let is_non_fatal_helper = matches!(
+                            linux.pid_debug_label_map.get(&pid).map(String::as_str),
+                            Some("snd helper" | "media helper")
+                        );
+                        if is_non_fatal_helper && worker_process_pids.remove(&(pid as Pid)) {
+                            if siginfo.ssi_code == libc::CLD_EXITED && siginfo.ssi_status == 0 {
+                                info!("child {} exited successfully", pid_label);
+                            } else {
+                                warn!(
+                                    "non-fatal child {} exited: signo {}, status {}, code {}; keeping VM alive",
+                                    pid_label,
+                                    siginfo.ssi_signo,
+                                    siginfo.ssi_status,
+                                    siginfo.ssi_code
+                                );
+                            }
+                            continue;
+                        }
+
                         // Allow clean exits of a child process in `worker_process_pids`.
                         if siginfo.ssi_signo == libc::SIGCHLD as u32
                             && siginfo.ssi_code == libc::CLD_EXITED
