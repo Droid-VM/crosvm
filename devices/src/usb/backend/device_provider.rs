@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use base::error;
+use base::info;
 use base::AsRawDescriptor;
 use base::EventType;
 use base::RawDescriptor;
@@ -26,6 +27,7 @@ use crate::usb::backend::error::Error;
 use crate::usb::backend::error::Result;
 use crate::usb::backend::fido_backend::fido_provider::attach_security_key;
 use crate::usb::backend::host_backend::host_backend_device_provider::attach_host_backend_device;
+use crate::usb::backend::uvc_backend;
 use crate::usb::xhci::usb_hub::UsbHub;
 use crate::usb::xhci::xhci_backend_device::XhciBackendDevice;
 use crate::usb::xhci::xhci_backend_device_provider::XhciBackendDeviceProvider;
@@ -88,6 +90,11 @@ impl DeviceProvider {
                         Arc::downgrade(&handler),
                     )
                     .map_err(Error::AddToEventLoop)?;
+                // The virtual camera is part of the board rather than a user
+                // attachable device: attach it before the guest boots.
+                if let Err(e) = inner.attach_virtual_camera() {
+                    error!("failed to attach the virtual UVC camera: {}", e);
+                }
                 *self = DeviceProvider::Started { inner };
                 Ok(())
             }
@@ -159,6 +166,27 @@ impl ProviderInner {
             usb_hub,
             devices: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Attaches one built in virtual UVC camera per requested host camera.
+    fn attach_virtual_camera(&self) -> Result<()> {
+        let cameras = uvc_camera_index_list();
+        let slots = cameras.len().min(uvc_backend::camera::CAMERA_SLOTS);
+        for (slot, camera_id) in cameras.into_iter().take(slots).enumerate() {
+            let camera = uvc_backend::uvc_device::attach_virtual_camera(
+                DeviceState::new(self.fail_handle.clone(), self.job_queue.clone()),
+                self.event_loop.clone(),
+                slot,
+                camera_id.clone(),
+            )?;
+            match self.usb_hub.connect_backend(camera) {
+                Ok(port) => info!(
+                    "usb: virtual UVC camera {slot} (host camera {camera_id}) on port {port}"
+                ),
+                Err(e) => error!("failed to connect the virtual UVC camera {slot}: {e}"),
+            }
+        }
+        Ok(())
     }
 
     fn handle_attach_device(&self, usb_file: File) -> UsbControlResult {
@@ -316,6 +344,20 @@ impl ProviderInner {
         tube.send(&result).map_err(Error::WriteControlTube)?;
         Ok(())
     }
+}
+
+/// Cameras requested on the command line, one per `--uvc-camera`. Written once
+/// before the VM starts. Empty unless `--uvc-camera` is explicitly supplied.
+static UVC_CAMERAS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Records the cameras the VM asked for.
+pub fn set_uvc_cameras(cameras: Vec<String>) {
+    let _ = UVC_CAMERAS.set(cameras);
+}
+
+/// Host camera indexes to expose, strictly opt-in via `--uvc-camera`.
+fn uvc_camera_index_list() -> Vec<String> {
+    UVC_CAMERAS.get().cloned().unwrap_or_default()
 }
 
 impl EventHandler for ProviderInner {
