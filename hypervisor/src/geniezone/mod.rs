@@ -1245,8 +1245,14 @@ impl Vcpu for GeniezoneVcpu {
             }
             GZVM_EXIT_INTERNAL_ERROR => Ok(VcpuExit::InternalError),
             GZVM_EXIT_SHUTDOWN => Ok(VcpuExit::Shutdown(Ok(()))),
-            GZVM_EXIT_UNKNOWN => panic!("unknown gzvm exit reason\n"),
-            r => panic!("unknown gzvm exit reason: {}", r),
+            GZVM_EXIT_UNKNOWN => {
+                error!("unknown gzvm exit reason (GZVM_EXIT_UNKNOWN)");
+                Err(Error::new(EINVAL))
+            }
+            r => {
+                error!("unknown gzvm exit reason: {}", r);
+                Err(Error::new(EINVAL))
+            }
         }
     }
 
