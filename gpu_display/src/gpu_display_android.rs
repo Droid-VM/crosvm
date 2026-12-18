@@ -13,14 +13,11 @@ use std::process::abort;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::slice;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base::error;
 use base::AsRawDescriptor;
 use base::Event;
-use base::EventWaitResult;
 use base::FromRawDescriptor;
 use base::RawDescriptor;
 use base::SafeDescriptor;
@@ -153,6 +150,14 @@ extern "C" {
     /// posted now can reach a screen. The native side reads the current state under its surface
     /// lock and never waits for one to arrive: this is asked once per frame from a timer thread.
     fn android_display_has_consumer(ctx: *mut AndroidDisplayContext) -> bool;
+
+    /// Hands the native side an eventfd to write whenever the app attaches a scanout Surface, so a
+    /// producer that skipped frames while nobody watched is woken to present the current one. The
+    /// fd stays owned by this side and outlives the context.
+    fn android_display_set_consumer_event(ctx: *mut AndroidDisplayContext, fd: i32);
+
+    /// Moves whenever the app attaches the scanout Surface or redraws its saved frame.
+    fn android_display_consumer_generation(ctx: *mut AndroidDisplayContext) -> u64;
 
     /// `out_completion_fence_fd` is written by the callee and is mandatory: the C side rejects a
     /// null pointer outright, and on the async-blit path it hands back an owned sync_file fd that
@@ -348,60 +353,13 @@ impl GpuDisplaySurface for AndroidSurface {
     }
 }
 
-/// Optional native hooks exported by `libcrosvm_android_display_client`:
-/// - `android_display_set_consumer_event` (or legacy `android_display_set_consumer_eventfd`) to
-///   register an eventfd signaled whenever a display Surface attaches or redraws (or `-1` on drop);
-/// - `android_display_consumer_generation` to query the native consumer generation counter.
-/// Resolved dynamically via `dlsym` so crosvm stays link-compatible with both older and newer
-/// `libcrosvm_android_display_client` builds.
-type SetConsumerEventFdFn = unsafe extern "C" fn(*mut AndroidDisplayContext, c_int);
-type ConsumerGenerationFn = unsafe extern "C" fn(*mut AndroidDisplayContext) -> u64;
-
-fn resolve_set_consumer_eventfd() -> Option<SetConsumerEventFdFn> {
-    for name in [
-        b"android_display_set_consumer_event\0".as_slice(),
-        b"android_display_set_consumer_eventfd\0".as_slice(),
-    ] {
-        // SAFETY: `dlsym` on `RTLD_DEFAULT` with a NUL-terminated symbol name returns either NULL
-        // or the matching C function pointer.
-        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const c_char) };
-        if !sym.is_null() {
-            // SAFETY: symbol matches the C ABI of `android_display_set_consumer_event(fd)`.
-            return Some(unsafe {
-                std::mem::transmute::<*mut libc::c_void, SetConsumerEventFdFn>(sym)
-            });
-        }
-    }
-    None
-}
-
-fn resolve_consumer_generation() -> Option<ConsumerGenerationFn> {
-    // SAFETY: `dlsym` on `RTLD_DEFAULT` with a NUL-terminated symbol name returns either NULL or
-    // the matching C function pointer.
-    let sym = unsafe {
-        libc::dlsym(
-            libc::RTLD_DEFAULT,
-            b"android_display_consumer_generation\0".as_ptr() as *const c_char,
-        )
-    };
-    if sym.is_null() {
-        None
-    } else {
-        // SAFETY: symbol matches the C ABI of `android_display_consumer_generation`.
-        Some(unsafe { std::mem::transmute::<*mut libc::c_void, ConsumerGenerationFn>(sym) })
-    }
-}
-
 pub struct DisplayAndroid {
     context: Rc<AndroidDisplayContextWrapper>,
     imports: Rc<RefCell<BTreeMap<u32, i64>>>,
     surfaces: BTreeMap<u32, NonNull<AndroidDisplaySurface>>,
     /// Written by the native side when the app attaches a scanout Surface or redraws its saved
-    /// frame; drained in `flush`.
+    /// frame (see `android_display_set_consumer_event`); drained in `flush`.
     event: Event,
-    set_consumer_eventfd: Option<SetConsumerEventFdFn>,
-    consumer_generation_fn: Option<ConsumerGenerationFn>,
-    consumer_generation: AtomicU64,
 }
 
 impl DisplayAndroid {
@@ -414,20 +372,13 @@ impl DisplayAndroid {
         .ok_or(GpuDisplayError::Unsupported)?;
         let context = AndroidDisplayContextWrapper(context);
         let event = Event::new().map_err(|_| GpuDisplayError::CreateEvent)?;
-        let set_consumer_eventfd = resolve_set_consumer_eventfd();
-        if let Some(register_fn) = set_consumer_eventfd {
-            // SAFETY: `context` is valid and `event` outlives the registration (unregistered in Drop).
-            unsafe { register_fn(context.0.as_ptr(), event.as_raw_descriptor()) };
-        }
-        let consumer_generation_fn = resolve_consumer_generation();
+        // SAFETY: `context` is valid and `event` outlives the registration (unregistered in Drop).
+        unsafe { android_display_set_consumer_event(context.0.as_ptr(), event.as_raw_descriptor()) };
         Ok(DisplayAndroid {
             context: context.into(),
             imports: Rc::new(RefCell::new(BTreeMap::new())),
             surfaces: BTreeMap::new(),
             event,
-            set_consumer_eventfd,
-            consumer_generation_fn,
-            consumer_generation: AtomicU64::new(0),
         })
     }
 }
@@ -435,11 +386,9 @@ impl DisplayAndroid {
 impl Drop for DisplayAndroid {
     fn drop(&mut self) {
         let context = self.context.0.as_ptr();
-        if let Some(register_fn) = self.set_consumer_eventfd {
-            // SAFETY: unregister before `self.event` is closed so the binder thread never writes to
-            // a closed descriptor.
-            unsafe { register_fn(context, -1) };
-        }
+        // SAFETY: unregister before `self.event` is closed so the binder thread never writes to a
+        // closed descriptor.
+        unsafe { android_display_set_consumer_event(context, -1) };
         let imports = std::mem::take(&mut *self.imports.borrow_mut());
         for raw_handle in imports.into_values() {
             // SAFETY: every handle was created by the matching native import call and is
@@ -453,9 +402,7 @@ impl DisplayT for DisplayAndroid {
     /// Runs first on every wakeup of this display's event. The only thing that writes it is the app
     /// attaching a Surface; reading it here is what keeps a level-triggered wait from spinning.
     fn flush(&self) {
-        if let Ok(EventWaitResult::Signaled) = self.event.wait_timeout(Duration::ZERO) {
-            self.consumer_generation.fetch_add(1, Ordering::Relaxed);
-        }
+        let _ = self.event.wait_timeout(Duration::ZERO);
     }
     fn is_dmabuf_import_supported(&mut self) -> bool {
         // SAFETY: context is a live opaque handle owned by this DisplayAndroid.
@@ -483,12 +430,8 @@ impl DisplayT for DisplayAndroid {
     /// Moves on every Surface attach and saved-frame redraw. The latter matters: the redraw puts a
     /// possibly stale frame up, and the producer has to present the current one over it.
     fn consumer_generation(&self) -> u64 {
-        if let Some(gen_fn) = self.consumer_generation_fn {
-            // SAFETY: context is a live opaque handle owned by this DisplayAndroid.
-            unsafe { gen_fn(self.context.0.as_ptr()) }
-        } else {
-            self.consumer_generation.load(Ordering::Relaxed)
-        }
+        // SAFETY: context is a live opaque handle owned by this DisplayAndroid.
+        unsafe { android_display_consumer_generation(self.context.0.as_ptr()) }
     }
 
     fn create_surface(
