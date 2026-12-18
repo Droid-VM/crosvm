@@ -125,6 +125,8 @@ struct RingState {
     primed: bool,
     /// Frames the endpoint takes at a time ([`OutputRing::fit_burst`]); 0 until it is known.
     burst: usize,
+    period_frames: usize,
+    buffering: bool,
 }
 
 impl OutputRing {
@@ -137,6 +139,8 @@ impl OutputRing {
                 debt: 0,
                 primed: false,
                 burst: 0,
+                period_frames: capacity / frame_size.max(1) / OUTPUT_RING_PERIODS,
+                buffering: true,
             }),
             space: Condvar::new(),
             lost: AtomicBool::new(false),
@@ -149,6 +153,7 @@ impl OutputRing {
         state.data.clear();
         state.debt = 0;
         state.primed = false;
+        state.buffering = true;
         self.lost.store(false, Ordering::Relaxed);
     }
 
@@ -226,15 +231,26 @@ extern "C" fn output_data_callback(
     let want = num_frames.max(0) as usize * frame_size;
     // SAFETY: AAudio hands over a buffer of num_frames frames in the stream's format.
     let out = unsafe { std::slice::from_raw_parts_mut(audio as *mut u8, want) };
+    let prime_bytes = if state.burst > state.period_frames {
+        want.saturating_mul(2)
+    } else {
+        want.saturating_add(state.period_frames.saturating_mul(frame_size))
+    }
+    .min(state.capacity);
+    // Wait until the ring holds a full callback plus reserve before playing, and
+    // re-prime on an underrun instead of charging `debt` against future 1x real-time
+    // periods (which locks the ring permanently below one callback burst).
+    if state.buffering && state.data.len() < prime_bytes {
+        out.fill(0);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+    state.buffering = state.data.len() < want;
     let n = state.data.len().min(want);
     let (a, b) = state.data.as_slices();
     let from_a = a.len().min(n);
     out[..from_a].copy_from_slice(&a[..from_a]);
     out[from_a..n].copy_from_slice(&b[..n - from_a]);
     state.data.drain(..n);
-    if state.primed {
-        state.debt += want - n;
-    }
     drop(state);
     out[n..].fill(0);
     ring.space.notify_one();
@@ -1046,7 +1062,9 @@ impl AsyncPlaybackBufferStream for AudioStream {
     ) -> Result<AsyncPlaybackBuffer<'a>, BoxError> {
         let buffer_size = self.buffer.len() / self.frame_size;
         let ring = self.buffer_drop.stream.open.ring.clone();
-        if let Some(ring) = ring.filter(|_| self.buffer_drop.stream.connected()) {
+        if let Some(ring) = ring.filter(|ring| {
+            self.buffer_drop.stream.connected() && ring.burst_frames() <= buffer_size
+        }) {
             // The ring paces: its room is what the endpoint has played. A schedule of its own
             // here would only fall behind at every stall of this thread and, re-anchoring, leave
             // that much more of the guest's audio queued behind it for good -- the sound drifting
@@ -1056,11 +1074,19 @@ impl AsyncPlaybackBufferStream for AudioStream {
             // Waited here, on the executor, and not in the commit: the guest's periods reach this
             // stream through a task on the same executor, and a thread blocked in the commit
             // never lets it run -- every period then comes up empty and plays as silence.
-            let wait = ring.wait_for_room(buffer_size, self.frame_rate);
-            if !wait.is_zero() {
+            loop {
+                let wait = ring.wait_for_room(buffer_size, self.frame_rate);
+                if wait.is_zero()
+                    || !self.buffer_drop.stream.connected()
+                    || ring.lost.load(Ordering::Relaxed)
+                {
+                    break;
+                }
                 ex.delay(wait).await?;
             }
         } else {
+            // A deep-buffer callback consumes several guest periods at once. Space the
+            // completions so a cyclic WaveRT client can refill between periods.
             self.total_frames += buffer_size as u64;
             let start_time = self.pace(ex, buffer_size).await?;
             self.next_frame = start_time
@@ -1431,6 +1457,7 @@ mod tests {
                     retry_at: Instant::now() + Duration::from_secs(3600),
                     reported_lost: true,
                     idle: false,
+                    consecutive_stalls: 0,
                 },
                 direction,
                 frame_size: FRAME_SIZE,
@@ -1504,6 +1531,104 @@ mod tests {
         let due = deadline_after(PERIOD_FRAMES as u64);
         assert!(stream.next_frame >= before + due && stream.next_frame <= after + due);
     }
+    #[test]
+    fn deep_buffer_ring_primes_and_recovers_without_debt_oscillation() {
+        let burst = 1922usize;
+        let ring = OutputRing::new(PERIOD_FRAMES * OUTPUT_RING_PERIODS * FRAME_SIZE, FRAME_SIZE);
+        ring.fit_burst(burst);
+
+        let period_bytes = PERIOD_FRAMES * FRAME_SIZE;
+        let signal = vec![0x5Au8; period_bytes];
+        let mut out = vec![0xFFu8; burst * FRAME_SIZE];
+
+        // While fewer than 2 bursts are queued, callbacks output clean silence without draining
+        // partial periods out of the ring.
+        for _ in 0..8 {
+            assert_eq!(ring.push(&signal, Duration::ZERO), period_bytes);
+        }
+        assert!(ring.state.lock().unwrap().data.len() < burst * 2 * FRAME_SIZE);
+        output_data_callback(
+            std::ptr::null_mut(),
+            (&ring as *const OutputRing) as *mut c_void,
+            out.as_mut_ptr() as *mut c_void,
+            burst as i32,
+        );
+        assert!(out.iter().all(|&b| b == 0));
+        assert_eq!(ring.state.lock().unwrap().data.len(), 8 * period_bytes);
+
+        // Once the 9th period crosses 2 * burst, playback begins with full non-zero audio and
+        // zero debt.
+        assert_eq!(ring.push(&signal, Duration::ZERO), period_bytes);
+        output_data_callback(
+            std::ptr::null_mut(),
+            (&ring as *const OutputRing) as *mut c_void,
+            out.as_mut_ptr() as *mut c_void,
+            burst as i32,
+        );
+        assert!(out.iter().all(|&b| b == 0x5A));
+        assert_eq!(ring.state.lock().unwrap().debt, 0);
+    }
+
+    #[test]
+    fn low_latency_ring_primes_without_debt_on_underrun() {
+        let burst = 192usize;
+        let ring = OutputRing::new(PERIOD_FRAMES * OUTPUT_RING_PERIODS * FRAME_SIZE, FRAME_SIZE);
+        ring.fit_burst(burst);
+
+        let period_bytes = PERIOD_FRAMES * FRAME_SIZE;
+        let signal = vec![0x33u8; period_bytes];
+        let mut out = vec![0xFFu8; burst * FRAME_SIZE];
+
+        // First period alone (480 frames < burst + period = 672 frames) holds in buffering mode.
+        assert_eq!(ring.push(&signal, Duration::ZERO), period_bytes);
+        output_data_callback(
+            std::ptr::null_mut(),
+            (&ring as *const OutputRing) as *mut c_void,
+            out.as_mut_ptr() as *mut c_void,
+            burst as i32,
+        );
+        assert!(out.iter().all(|&b| b == 0));
+
+        // Second period crosses the prime threshold; callback plays full burst cleanly.
+        assert_eq!(ring.push(&signal, Duration::ZERO), period_bytes);
+        output_data_callback(
+            std::ptr::null_mut(),
+            (&ring as *const OutputRing) as *mut c_void,
+            out.as_mut_ptr() as *mut c_void,
+            burst as i32,
+        );
+        assert!(out.iter().all(|&b| b == 0x33));
+        assert_eq!(ring.state.lock().unwrap().debt, 0);
+    }
+
+    #[no_mangle]
+    extern "C" fn AAudioStreamBuilder_setDataCallback(
+        _builder: *mut AAudioStreamBuilder,
+        _callback: extern "C" fn(*mut AAudioStream, *mut c_void, *mut c_void, i32) -> i32,
+        _user: *mut c_void,
+    ) {
+        unimplemented!();
+    }
+
+    #[no_mangle]
+    extern "C" fn AAudioStreamBuilder_setErrorCallback(
+        _builder: *mut AAudioStreamBuilder,
+        _callback: extern "C" fn(*mut AAudioStream, *mut c_void, i32),
+        _user: *mut c_void,
+    ) {
+        unimplemented!();
+    }
+
+    #[no_mangle]
+    extern "C" fn AAudioStream_getPerformanceMode(_stream: *mut AAudioStream) -> i32 {
+        unimplemented!();
+    }
+
+    #[no_mangle]
+    extern "C" fn AAudioStream_getFramesPerBurst(_stream: *mut AAudioStream) -> i32 {
+        unimplemented!();
+    }
+
     // The eight AAudio entry points this fork added and that `libaaudio_stub` never grew. The
     // host test binary does not link without them: both paths under test reach
     // `open_aaudio_stream`, through `try_reconnect` on the capture side and through the commit

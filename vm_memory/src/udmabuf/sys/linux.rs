@@ -15,6 +15,7 @@ use base::ioctl_with_ptr;
 use base::pagesize;
 use base::FromRawDescriptor;
 use base::MappedRegion;
+use base::RawDescriptor;
 use base::SafeDescriptor;
 use data_model::flexible_array_impl;
 use data_model::FlexibleArrayWrapper;
@@ -99,6 +100,38 @@ impl UnixUdmabufDriver {
     /// and is handed one the VMM opened before it dropped its privileges.
     pub fn from_file(driver_fd: File) -> UnixUdmabufDriver {
         UnixUdmabufDriver { driver_fd }
+    }
+
+    /// A dma-buf over `size` bytes at `offset` of `memfd`, for memory a device was handed as a
+    /// descriptor and an offset rather than as guest addresses (a slice of the `media_host` pool
+    /// lent to a codec). Both must be page-aligned.
+    pub fn create_udmabuf_from_fd(
+        &self,
+        memfd: RawDescriptor,
+        offset: u64,
+        size: u64,
+    ) -> UdmabufResult<SafeDescriptor> {
+        let pgsize = pagesize() as u64;
+        if size == 0 || offset % pgsize != 0 || size % pgsize != 0 {
+            return Err(UdmabufError::NotPageAligned);
+        }
+        let mut list = UdmabufCreateList::new(1);
+        let items = list.mut_entries_slice();
+        items[0].memfd = memfd as u32;
+        items[0].__pad = 0;
+        items[0].offset = offset;
+        items[0].size = size;
+        // SAFETY: the list holds the one entry it was allocated for.
+        let fd = unsafe {
+            let create_list = list.as_mut_ptr();
+            (*create_list).flags = UDMABUF_FLAGS_CLOEXEC;
+            ioctl_with_ptr(&self.driver_fd, UDMABUF_CREATE_LIST, create_list)
+        };
+        if fd < 0 {
+            return Err(UdmabufError::DmabufCreationFail(IoError::last_os_error()));
+        }
+        // SAFETY: the ioctl returned a new descriptor that nothing else owns.
+        Ok(unsafe { SafeDescriptor::from_raw_descriptor(fd) })
     }
 }
 

@@ -184,6 +184,28 @@ static uint16_t keysym_to_linux(uint32_t keysym) {
     return 0;
 }
 
+/* Wakes the display's owner without queueing an input event: a consumer arrived, and the producer,
+ * which skips frames while nobody watches, has to present the current one. The fd is written under
+ * ring_lock for the same reason ring_push does it there -- the lock is what orders it against the
+ * fd being set. */
+void vnc_server_wake(vnc_server_t* s) {
+    if (!s)
+        return;
+    pthread_mutex_lock(&s->ring_lock);
+    if (s->input_event_fd >= 0) {
+        uint64_t val = 1;
+        (void)write(s->input_event_fd, &val, sizeof(val));
+    }
+    pthread_mutex_unlock(&s->ring_lock);
+}
+
+/* A client on the pixel path. It is already on clientHead when this runs (rfbserver.c inserts it
+ * before calling the hook), so `vnc_server_has_clients` is true by the time the owner wakes. */
+static enum rfbNewClientAction vnc_new_client_hook(rfbClientPtr cl) {
+    vnc_server_wake((struct vnc_server*)cl->screen->screenData);
+    return RFB_CLIENT_ACCEPT;
+}
+
 static void ring_push(struct vnc_server* s, const struct vnc_input_event* ev) {
     pthread_mutex_lock(&s->ring_lock);
     unsigned next = (s->ring.head + 1) & INPUT_RING_MASK;
@@ -450,6 +472,7 @@ vnc_server_t* vnc_server_create(int width, int height, const char* host, int por
     server->screen->kbdAddEvent = vnc_kbd_callback;
     server->screen->ptrAddEvent = vnc_ptr_callback;
     server->screen->displayHook = vnc_display_hook;
+    server->screen->newClientHook = vnc_new_client_hook;
     if (password && password[0]) {
         server->passwords[0] = strdup(password);
         server->passwords[1] = NULL;

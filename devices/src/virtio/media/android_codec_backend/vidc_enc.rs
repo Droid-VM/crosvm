@@ -75,6 +75,7 @@ use super::vidc::IOC_READ;
 use super::vidc::IOC_WRITE;
 use super::vidc::MEMORY_DMABUF;
 use super::vidc::OUTPUT_MPLANE;
+use super::vidc::VIDC_CID_LOWLATENCY_MODE;
 use super::vidc::VIDIOC_DQBUF;
 use super::vidc::VIDIOC_G_FMT;
 use super::vidc::VIDIOC_QBUF;
@@ -104,6 +105,15 @@ const STREAMOFF_DRAIN: Duration = Duration::from_millis(1500);
 /// at any size with a 100 ms poll, 157 fps at 1080p with 1 ms), so while it works it is asked.
 const POLL_BUSY_MS: i32 = 1;
 const POLL_IDLE_MS: i32 = 100;
+/// The operating rate the driver is asked to clock for, `S_PARM(CAPTURE)` (the encoder has no
+/// control for it; the decoder's 0x992006 is EINVAL here): 32767 fps, the Q16 0x7fff0000 the
+/// decoder asks for too, msm_vidc's turbo. By default it clocks for the session's frame rate,
+/// and a remote desktop client waits for each frame before it sends the next, so a frame's time
+/// is its latency. Measured with win3d/probe/host/vencbench.c on an SM8850, one frame at a time,
+/// 2560x1440 H.264 at QP 15: a frame of text 8.1 -> 2.6 ms, a 750 kB frame of noisy video 44 ->
+/// 17.5 ms (with LOWLATENCY_MODE); the same picture quality and size within 0.2 %. Below about
+/// 420 fps it changes nothing at this size; two such sessions at once still both open.
+const ENC_OPERATING_RATE: u32 = 32767;
 
 const NV12: u32 = u32::from_le_bytes(*b"NV12");
 
@@ -409,6 +419,21 @@ impl Encoder {
             if let Err(e) = set_control(fd, cid, value) {
                 warn!("encoder session {}: msm_vidc {} {}: errno {}; its default", id, what, value, e);
             }
+        }
+        // As fast as it can (`ENC_OPERATING_RATE`), each coded frame out without the driver
+        // batching (low-latency mode: 8.1 -> 5.9 ms on its own). Best effort.
+        let mut parm: bindings::v4l2_streamparm = zeroed();
+        parm.type_ = CAPTURE_MPLANE;
+        // SAFETY: the capture member, for a CAPTURE type.
+        unsafe {
+            parm.parm.capture.timeperframe.numerator = 1;
+            parm.parm.capture.timeperframe.denominator = ENC_OPERATING_RATE;
+        }
+        if let Err(e) = xioctl(fd, VIDIOC_S_PARM, &mut parm) {
+            info!("encoder session {}: msm_vidc operating rate {}: errno {}", id, ENC_OPERATING_RATE, e);
+        }
+        if let Err(e) = set_control(fd, VIDC_CID_LOWLATENCY_MODE, 1) {
+            info!("encoder session {}: msm_vidc low-latency mode: errno {}", id, e);
         }
 
         let heap = File::options()

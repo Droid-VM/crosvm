@@ -684,8 +684,10 @@ pub mod keys {
     /// (`KEY_PREPEND_HEADER_TO_SYNC_FRAMES`), and the quantiser bounds (`KEY_VIDEO_QP_MIN` /
     /// `_MAX`, honoured by a codec with `FEATURE_QpBounds`).
     pub const PREPEND_HEADER_TO_SYNC_FRAMES: &CStr = c"prepend-sps-pps-to-idr-frames";
-    pub const VIDEO_QP_MIN: &CStr = c"video-qp-min";
-    pub const VIDEO_QP_MAX: &CStr = c"video-qp-max";
+    pub const VIDEO_QP_MIN_BY_TYPE: [&CStr; 3] =
+        [c"video-qp-i-min", c"video-qp-p-min", c"video-qp-b-min"];
+    pub const VIDEO_QP_MAX_BY_TYPE: [&CStr; 3] =
+        [c"video-qp-i-max", c"video-qp-p-max", c"video-qp-b-max"];
     /// `AMEDIACODEC_KEY_*` for `setParameters` (`NdkMediaCodec.cpp:1142-1148`).
     pub const REQUEST_SYNC_FRAME: &CStr = c"request-sync";
     pub const VIDEO_BITRATE: &CStr = c"video-bitrate";

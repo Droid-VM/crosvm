@@ -25,6 +25,9 @@ fn block_option_sparse_default() -> bool {
 fn block_option_lock_default() -> bool {
     true
 }
+fn block_option_direct_write_default() -> bool {
+    true
+}
 fn block_option_block_size_default() -> u32 {
     512
 }
@@ -96,6 +99,11 @@ pub struct DiskOption {
     // camel_case variant allowed for backward compatibility.
     #[serde(default, alias = "o_direct")]
     pub direct: bool,
+    /// With `direct`: whether writes use O_DIRECT too (default). `direct-write=false` keeps
+    /// O_DIRECT for reads only and sends writes through the host page cache; they become durable
+    /// when the guest flushes, as with QEMU cache=writeback (Linux hosts).
+    #[serde(default = "block_option_direct_write_default")]
+    pub direct_write: bool,
     /// Whether to lock the disk files. Uses flock on Unix and FILE_SHARE_* flags on Windows.
     #[serde(default = "block_option_lock_default")]
     pub lock: bool,
@@ -133,8 +141,8 @@ pub struct DiskOption {
     /// Number of entries in each of this device's virtqueues. Must be a power of two.
     /// Falls back to the device's built-in default when unset.
     ///
-    /// This device does not implement VIRTIO_RING_F_INDIRECT_DESC (see get_seg_max), so a
-    /// request's whole descriptor chain occupies the ring. The queue size therefore bounds
+    /// A guest that does not use VIRTIO_RING_F_INDIRECT_DESC (offered on the split queue)
+    /// puts a request's whole descriptor chain in the ring. The queue size then bounds
     /// both seg_max and how many bytes a guest can keep in flight: a queue depth of d with
     /// s data segments per request needs d*(s+2) descriptors. Raising it helps a guest that
     /// splits transfers into per-page segments -- Windows viostor is capped near 1MB
@@ -159,6 +167,7 @@ impl Default for DiskOption {
             root: false,
             sparse: block_option_sparse_default(),
             direct: false,
+            direct_write: block_option_direct_write_default(),
             lock: block_option_lock_default(),
             block_size: block_option_block_size_default(),
             id: None,
