@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use base::error;
+use base::warn;
 use base::Error;
 use base::Event;
 use base::Result;
@@ -13,6 +14,7 @@ use hypervisor::geniezone::GeniezoneVcpu;
 use hypervisor::geniezone::GeniezoneVm;
 use hypervisor::DeviceKind;
 use hypervisor::IrqRoute;
+use hypervisor::IrqSource;
 use hypervisor::MPState;
 use hypervisor::Vcpu;
 use hypervisor::Vm;
@@ -40,6 +42,27 @@ fn default_irq_routing_table() -> Vec<IrqRoute> {
     routes
 }
 
+/// GICv3 message-based interrupts (`--mbi-spis`, enabled by default on GenieZone).
+///
+/// GZVM registers a VM's irqfds when the VM runs, and an MSI-X vector the guest enables at run
+/// time is a plain event: the irq handler thread waits on it (`service_irq_event`) and raises the
+/// SPI its route names; or, when the route is added, the device is handed that SPI's line
+/// directly (`mbi_route_event`). The SPIs themselves are registered with irqfds up front, before
+/// any device runs, exactly as Gunyah does in `devices/src/irqchip/gunyah.rs`.
+///
+/// GZVM's distributor does not advertise GICD_TYPER.MBIS, so Linux cannot use the GICv3 MBI
+/// protocol itself; the FDT additionally exposes an `arm,gic-v2m-frame` child whose doorbell is
+/// this same `MbiFrame` (see aarch64/src/fdt.rs), which is what Linux and the Windows firmware
+/// consume.
+struct Mbi {
+    base_spi: u32,
+    doorbell: u64,
+    /// The line of each MBI SPI.
+    spis: Vec<Event>,
+    /// MSI vectors, indexed by the `IrqEventIndex` handed out for them: (gsi, event, SPI offset).
+    vectors: Vec<Option<(u32, Event, Option<usize>)>>,
+}
+
 /// IrqChip implementation where the entire IrqChip is emulated by GZVM.
 ///
 /// This implementation will use the GZVM API to create and configure the in-kernel irqchip.
@@ -48,6 +71,7 @@ pub struct GeniezoneKernelIrqChip {
     pub(super) vcpus: Arc<Mutex<Vec<Option<GeniezoneVcpu>>>>,
     device_kind: DeviceKind,
     pub(super) routes: Arc<Mutex<Vec<IrqRoute>>>,
+    mbi: Arc<Mutex<Option<Mbi>>>,
 }
 
 // These constants indicate the address space used by the ARM vGIC.
@@ -113,6 +137,7 @@ impl GeniezoneKernelIrqChip {
             vcpus: Arc::new(Mutex::new((0..num_vcpus).map(|_| None).collect())),
             device_kind,
             routes: Arc::new(Mutex::new(default_irq_routing_table())),
+            mbi: Arc::new(Mutex::new(None)),
         })
     }
     /// Attempt to create a shallow clone of this aarch64 GzvmKernelIrqChip instance.
@@ -122,7 +147,39 @@ impl GeniezoneKernelIrqChip {
             vcpus: self.vcpus.clone(),
             device_kind: self.device_kind,
             routes: self.routes.clone(),
+            mbi: self.mbi.clone(),
         })
+    }
+
+    /// Point the MSI vector for `route.gsi` at the MBI SPI its message names, if any.
+    ///
+    /// GZVM has no GICv3 ITS: a MSI/MSI-X message is a GICv2m-style doorbell write
+    /// (`address == doorbell`, `data == INTID`). Anything else is not ours to deliver and the
+    /// vector keeps its own event (the caller then falls back to the vector's event).
+    fn note_msi_route(&self, route: &IrqRoute) {
+        let mut mbi = self.mbi.lock();
+        let Some(mbi) = mbi.as_mut() else {
+            return;
+        };
+        let IrqSource::Msi { address, data } = route.source else {
+            return;
+        };
+        let spi = data.checked_sub(32 + mbi.base_spi).map(|spi| spi as usize);
+        let spi = match spi {
+            Some(spi) if address == mbi.doorbell && spi < mbi.spis.len() => Some(spi),
+            _ => {
+                warn!(
+                    "MBI: gsi {} message {:#x}/{:#x} is not an MBI SPI, dropped",
+                    route.gsi, address, data
+                );
+                None
+            }
+        };
+        for (gsi, _, target) in mbi.vectors.iter_mut().flatten() {
+            if *gsi == route.gsi {
+                *target = spi;
+            }
+        }
     }
 }
 
@@ -146,6 +203,38 @@ impl IrqChipAArch64 for GeniezoneKernelIrqChip {
     fn finalize(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Register the MBI SPIs' lines with GZVM now, before any device runs, and return the frame's
+    /// lines for `devices::MbiFrame`. From here on, every edge event the irq chip is given is an
+    /// MSI vector (see `register_edge_irq_event`).
+    fn enable_mbi(&mut self, base_spi: u32, count: u32, doorbell: u64) -> Result<Vec<Event>> {
+        let mut spis = Vec::new();
+        for spi in base_spi..base_spi + count {
+            let event = Event::new()?;
+            self.vm.register_irqfd(spi, &event, None)?;
+            spis.push(event);
+        }
+        let frame = spis.iter().map(Event::try_clone).collect::<Result<Vec<_>>>()?;
+        *self.mbi.lock() = Some(Mbi {
+            base_spi,
+            doorbell,
+            spis,
+            vectors: Vec::new(),
+        });
+        Ok(frame)
+    }
+
+    fn mbi_route_event(&self, gsi: u32) -> Option<Event> {
+        let mbi = self.mbi.lock();
+        let mbi = mbi.as_ref()?;
+        let spi = mbi
+            .vectors
+            .iter()
+            .flatten()
+            .find(|(g, _, _)| *g == gsi)?
+            .2?;
+        mbi.spis[spi].try_clone().ok()
+    }
 }
 
 /// This IrqChip only works with Geniezone so we only implement it for GeniezoneVcpu.
@@ -167,12 +256,35 @@ impl IrqChip for GeniezoneKernelIrqChip {
         irq_event: &IrqEdgeEvent,
         _source: IrqEventSource,
     ) -> Result<Option<IrqEventIndex>> {
+        if let Some(mbi) = self.mbi.lock().as_mut() {
+            // An MSI vector: the irq handler thread waits on it and relays it to its route's SPI.
+            let vector = Some((irq, irq_event.get_trigger().try_clone()?, None));
+            let index = match mbi.vectors.iter().position(Option::is_none) {
+                Some(index) => {
+                    mbi.vectors[index] = vector;
+                    index
+                }
+                None => {
+                    mbi.vectors.push(vector);
+                    mbi.vectors.len() - 1
+                }
+            };
+            return Ok(Some(index));
+        }
         self.vm.register_irqfd(irq, irq_event.get_trigger(), None)?;
         Ok(None)
     }
 
     /// Unregister an event with edge-trigger semantic for a particular GSI.
     fn unregister_edge_irq_event(&mut self, irq: u32, irq_event: &IrqEdgeEvent) -> Result<()> {
+        if let Some(mbi) = self.mbi.lock().as_mut() {
+            for vector in mbi.vectors.iter_mut() {
+                if matches!(vector, Some((gsi, _, _)) if *gsi == irq) {
+                    *vector = None;
+                    return Ok(());
+                }
+            }
+        }
         self.vm.unregister_irqfd(irq, irq_event.get_trigger())
     }
 
@@ -196,17 +308,22 @@ impl IrqChip for GeniezoneKernelIrqChip {
 
     /// Route an IRQ line to an interrupt controller, or to a particular MSI vector.
     fn route_irq(&mut self, route: IrqRoute) -> Result<()> {
-        let mut routes = self.routes.lock();
-        routes.retain(|r| r.gsi != route.gsi);
-
-        routes.push(route);
+        {
+            let mut routes = self.routes.lock();
+            routes.retain(|r| r.gsi != route.gsi);
+            routes.push(route);
+        }
+        // MBI: remember which SPI the guest's MSI message names for this vector.
+        self.note_msi_route(&route);
         Ok(())
     }
 
     /// Replace all irq routes with the supplied routes
     fn set_irq_routes(&mut self, routes: &[IrqRoute]) -> Result<()> {
-        let mut current_routes = self.routes.lock();
-        *current_routes = routes.to_vec();
+        *self.routes.lock() = routes.to_vec();
+        for route in routes {
+            self.note_msi_route(route);
+        }
         Ok(())
     }
 
@@ -229,9 +346,18 @@ impl IrqChip for GeniezoneKernelIrqChip {
     /// that triggered the irq event will be read from. If the irq is associated with a resample
     /// Event, then the deassert will only happen after an EOI is broadcast for a vector
     /// associated with the irq line.
-    /// This function should never be called on GeniezoneKernelIrqChip.
-    fn service_irq_event(&mut self, _event_index: IrqEventIndex) -> Result<()> {
-        error!("service_irq_event should never be called for GeniezoneKernelIrqChip");
+    /// On GenieZone this is an MBI MSI vector: relay it to the SPI its message named.
+    fn service_irq_event(&mut self, event_index: IrqEventIndex) -> Result<()> {
+        let mbi = self.mbi.lock();
+        let Some(mbi) = mbi.as_ref() else {
+            return Ok(());
+        };
+        if let Some(Some((_, event, target))) = mbi.vectors.get(event_index) {
+            event.wait()?;
+            if let Some(spi) = target {
+                mbi.spis[*spi].signal()?;
+            }
+        }
         Ok(())
     }
 

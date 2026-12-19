@@ -55,6 +55,7 @@ pub const AARCH64_MAX_REG_COUNT: usize = 1024;
 
 pub const PSCI_0_2: PsciVersion = PsciVersion { major: 0, minor: 2 };
 pub const PSCI_1_0: PsciVersion = PsciVersion { major: 1, minor: 0 };
+pub const PSCI_1_1: PsciVersion = PsciVersion { major: 1, minor: 1 };
 
 /// AArch64 system register as used in MSR/MRS instructions.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]

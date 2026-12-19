@@ -2394,12 +2394,58 @@ fn create_guest_memory(
     Ok(guest_mem)
 }
 
+/// MBI SPIs GenieZone gets when the caller did not pass `--mbi-spis`.
+///
+/// DroidVM's daemon only passed `--mbi-spis 64` for Gunyah, so GenieZone VMs had no MSI/MSI-X
+/// at all: every PCI device fell back to a shared INTx line, and Windows firmware could not
+/// build a MADT GIC MSI Frame. GenieZone's GIC is a GICv3 without an ITS, so message interrupts
+/// have to go through the MBI doorbell; default it on. The range is SPIs 32..95 (INTID 64..127,
+/// inside the 96 SPIs a GICD_TYPER.ITLinesNumber of 3 covers), matching the GICv2m frame the
+/// AArch64 FDT advertises.
 #[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
-fn run_gz(device_path: Option<&Path>, cfg: Config, components: VmComponents) -> Result<ExitState> {
+const GENIEZONE_DEFAULT_MBI_SPIS: u32 = 64;
+
+#[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
+fn run_gz(
+    device_path: Option<&Path>,
+    cfg: Config,
+    mut components: VmComponents,
+) -> Result<ExitState> {
     use devices::GeniezoneKernelIrqChip;
     use hypervisor::geniezone::Geniezone;
     use hypervisor::geniezone::GeniezoneVcpu;
     use hypervisor::geniezone::GeniezoneVm;
+
+    // GenieZone needs MSI/MSI-X and the DroidVM daemon does not pass --mbi-spis for it (see
+    // GENIEZONE_DEFAULT_MBI_SPIS). Do this before arch_memory_layout / VM creation so the FDT,
+    // the MbiFrame and the reserved SPIs all agree. An explicit non-zero --mbi-spis is respected.
+    if components.mbi_spis == 0 {
+        components.mbi_spis = GENIEZONE_DEFAULT_MBI_SPIS;
+        base::info!(
+            "GenieZone: no --mbi-spis given, enabling default MBI with {} SPIs",
+            components.mbi_spis
+        );
+    }
+
+    // qemu-gzvm withdrew VIRTIO_RING_F_EVENT_IDX under GZVM because the index-based kick /
+    // notification handshakes are not reliable across GZ's stage-2 (see qemu commit a77e3a93f;
+    // multi-vCPU guests hang). `base_features` is process-global, so turn it off before any
+    // virtio device is constructed. CROSVM_GZVM_EVENT_IDX=1 re-enables it for debugging.
+    match std::env::var("CROSVM_GZVM_EVENT_IDX").as_deref() {
+        Ok("1") | Ok("on") => {
+            base::warn!(
+                "GenieZone: offering VIRTIO_RING_F_EVENT_IDX (CROSVM_GZVM_EVENT_IDX); \
+                 multi-vCPU guests may hang"
+            );
+        }
+        _ => {
+            devices::virtio::set_event_idx_enabled(false);
+            base::info!(
+                "GenieZone: disabling VIRTIO_RING_F_EVENT_IDX for virtio devices \
+                 (CROSVM_GZVM_EVENT_IDX=1 overrides)"
+            );
+        }
+    }
 
     let device_path = device_path.unwrap_or(Path::new(GENIEZONE_PATH));
     let gzvm = Geniezone::new_with_path(device_path)

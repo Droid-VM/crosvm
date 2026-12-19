@@ -130,3 +130,18 @@ extern "C" fn AAudioStream_write(
 extern "C" fn AAudioStream_close(_stream: *mut AAudioStream) {
     unimplemented!();
 }
+
+#[no_mangle]
+extern "C" fn AAudioStream_getFormat(_stream: *mut AAudioStream) -> AaudioFormatT {
+    unimplemented!()
+}
+
+#[no_mangle]
+extern "C" fn AAudioStream_getSampleRate(_stream: *mut AAudioStream) -> i32 {
+    unimplemented!()
+}
+
+#[no_mangle]
+extern "C" fn AAudioStream_getChannelCount(_stream: *mut AAudioStream) -> i32 {
+    unimplemented!()
+}
