@@ -232,7 +232,7 @@ const AARCH64_PMRESET_SIZE: u64 = 0x1000;
 // frame) that mbi-alias and the MADT's GIC MSI Frame point at; an MSI's address is its
 // MSI_SETSPI_NS. The MBI SPIs follow the ones the board wires (AARCH64_GIC_NR_SPIS).
 const AARCH64_MBI_FRAME_ADDR: u64 = 0x7000;
-const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
+pub(crate) const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
 // TCG PC Client TPM 2.0 CRB MMIO region (4 KiB page; Control Area at +0x40, data buffer +0x80..).
 // Placed at 0x9000 so 0x8000 stays reserved for Goldfish Battery (wip/virtio-mmio / #25);
 // edk2-gunyah#13 reads the doorbell base dynamically from FDT `tcg,tpm-crb` `reg`.
@@ -1829,6 +1829,22 @@ impl arch::LinuxArch for AArch64 {
 
         let psci_version = vcpus[0].get_psci_version().map_err(Error::GetPsciVersion)?;
 
+        // Static swiotlb is only allocated when the hypervisor requires it.  GenieZone does not
+        // (guest RAM is mapped directly into the host), so even if the launcher still passes
+        // `--swiotlb` do not advertise a restricted-dma-pool: create_fdt() would otherwise emit
+        // a size-only pool plus a PCI memory-region phandle, and the guest would reserve and
+        // bounce through RAM the VMM never set aside.  Gunyah/KVM keep their existing shape.
+        let swiotlb_fdt = if matches!(vm.hypervisor_kind(), HypervisorKind::Geniezone) {
+            None
+        } else {
+            components.swiotlb.map(|size| {
+                (
+                    get_swiotlb_addr(vm_block, size, vm.get_hypervisor()),
+                    size,
+                )
+            })
+        };
+
         let pci_cfg = fdt::PciConfigRegion {
             base: arch_memory_layout.pci_cam.start,
             size: arch_memory_layout.pci_cam.len().unwrap(),
@@ -2150,6 +2166,10 @@ impl arch::LinuxArch for AArch64 {
             None
         };
 
+        // GenieZone's GICv2m MSI frame: only when there is an MBI doorbell and the hypervisor
+        // is GZVM (Gunyah keeps msi-parent on the GIC node and its existing mbi-ranges path).
+        let gicv2m = mbi.is_some() && matches!(vm.hypervisor_kind(), HypervisorKind::Geniezone);
+
         // The tree has a smaller slot in a pseudo-unprotected VM: it shares a 2 MiB lent region
         // with the shim instead of sitting in 2 MiB of its own at the top of RAM.
         let fdt_max_size = if shares_guest_ram {
@@ -2179,12 +2199,7 @@ impl arch::LinuxArch for AArch64 {
             irq_chip.get_vgic_version() == DeviceKind::ArmVgicV3,
             use_pmu,
             psci_version,
-            components.swiotlb.map(|size| {
-                (
-                    get_swiotlb_addr(vm_block, size, vm.get_hypervisor()),
-                    size,
-                )
-            }),
+            swiotlb_fdt,
             gpu_resv,
             gpu_guest_resv,
             venus_resv,
@@ -2221,6 +2236,7 @@ impl arch::LinuxArch for AArch64 {
             sbsa_uart_cfg,
             &virtio_mmio_fdt,
             mbi,
+            gicv2m,
         )
         .map_err(Error::CreateFdt)?;
 

@@ -46,6 +46,7 @@ use crate::AARCH64_GIC_CPUI_SIZE;
 use crate::AARCH64_GIC_DIST_BASE;
 use crate::AARCH64_GIC_DIST_SIZE;
 use crate::AARCH64_GIC_REDIST_SIZE;
+use crate::AARCH64_MBI_FRAME_SIZE;
 use crate::AARCH64_PHYS_MEM_START;
 use crate::AARCH64_PMU_IRQ;
 use crate::AARCH64_PROTECTED_VM_FW_START;
@@ -73,6 +74,9 @@ const PHANDLE_GIC: u32 = 1;
 const PHANDLE_RESTRICTED_DMA_POOL: u32 = 2;
 const PHANDLE_SIMPLEFB_RESERVED: u32 = 3;
 const PHANDLE_GPIO: u32 = 4;
+// GICv2m MSI frame child of the GIC node (GenieZone's MBI doorbell, exposed as the standard
+// arm,gic-v2m-frame binding for Linux; the Windows firmware reads the same node).
+const PHANDLE_GIC_V2M: u32 = 5;
 
 // Shared fixed clock (apb_pclk) for the AMBA PrimeCell devices (PL030 RTC and
 // PL061 GPIO).
@@ -407,7 +411,8 @@ fn create_gic_node(
     is_gicv3: bool,
     num_cpus: u64,
     mbi: Option<(u32, u32, u64)>,
-) -> Result<()> {
+    gicv2m: bool,
+) -> Result<Option<u32>> {
     let mut gic_reg_prop = [AARCH64_GIC_DIST_BASE, AARCH64_GIC_DIST_SIZE, 0, 0];
 
     let intc_node = fdt.root_mut().subnode_mut("intc")?;
@@ -426,13 +431,45 @@ fn create_gic_node(
     intc_node.set_prop("phandle", PHANDLE_GIC)?;
     intc_node.set_prop("#address-cells", 2u32)?;
     intc_node.set_prop("#size-cells", 2u32)?;
+    let mut msi_parent = None;
     if let Some((base_intid, count, frame)) = mbi {
         intc_node.set_prop("msi-controller", ())?;
         intc_node.set_prop("mbi-ranges", &[base_intid, count])?;
         intc_node.set_prop("mbi-alias", frame)?;
+
+        // GenieZone: GZVM's distributor does not advertise GICD_TYPER.MBIS, so Linux's GICv3
+        // MBI driver declines the mbi-ranges above.  A GICv2m frame is the binding Linux does
+        // accept on the !gic_dist_supports_lpis() path (and qemu-gzvm exposes exactly this
+        // node under GZVM).  The frame is crosvm's MbiFrame: reg is the frame base and the
+        // doorbell is at +0x40.  Windows firmware turns the same node into the MADT GIC MSI
+        // Frame; mbi-ranges/mbi-alias stay for the older firmware path and for Gunyah.
+        if gicv2m {
+            // Linux's of_address_to_resource() requires `ranges` on the parent `/intc`
+            // node to translate the child `v2m` frame's `reg` address; without it,
+            // gicv2m_of_init() fails with "Failed to allocate v2m resource".
+            intc_node.set_prop("ranges", ())?;
+            let v2m_node = intc_node.subnode_mut(&format!("v2m@{frame:x}"))?;
+            v2m_node.set_prop("compatible", "arm,gic-v2m-frame")?;
+            v2m_node.set_prop("msi-controller", ())?;
+            // Parent (the GIC node) has #address-cells = 2 and #size-cells = 2.
+            let reg = [
+                (frame >> 32) as u32,
+                frame as u32,
+                (AARCH64_MBI_FRAME_SIZE >> 32) as u32,
+                AARCH64_MBI_FRAME_SIZE as u32,
+            ];
+            v2m_node.set_prop("reg", &reg)?;
+            // Absolute INTIDs, as the GICv2m binding (and the firmware MADT SPIBase) expect.
+            v2m_node.set_prop("arm,msi-base-spi", base_intid)?;
+            v2m_node.set_prop("arm,msi-num-spis", count)?;
+            v2m_node.set_prop("phandle", PHANDLE_GIC_V2M)?;
+            msi_parent = Some(PHANDLE_GIC_V2M);
+        } else {
+            msi_parent = Some(PHANDLE_GIC);
+        }
     }
     add_symbols_entry(fdt, "intc", "/intc")?;
-    Ok(())
+    Ok(msi_parent)
 }
 
 fn create_timer_node(fdt: &mut Fdt, num_cpus: u32) -> Result<()> {
@@ -744,7 +781,7 @@ fn create_pci_nodes(
     cfg: PciConfigRegion,
     ranges: &[PciRange],
     dma_pool_phandle: Option<u32>,
-    msi: bool,
+    msi_parent: Option<u32>,
 ) -> Result<()> {
     // Add devicetree nodes describing a PCI generic host controller.
     // See Documentation/devicetree/bindings/pci/host-generic-pci.txt in the kernel
@@ -808,9 +845,10 @@ fn create_pci_nodes(
     pci_node.set_prop("interrupt-map", interrupts)?;
     pci_node.set_prop("interrupt-map-mask", &masks)?;
     pci_node.set_prop("dma-coherent", ())?;
-    if msi {
-        // MSI/MSI-X through the GIC's MBI SPIs (create_gic_node); INTx stays for the rest.
-        pci_node.set_prop("msi-parent", PHANDLE_GIC)?;
+    if let Some(msi_parent) = msi_parent {
+        // MSI/MSI-X through the GIC's MBI SPIs (create_gic_node); on GenieZone this points at
+        // the GICv2m frame child, elsewhere at the GIC itself. INTx stays for the rest.
+        pci_node.set_prop("msi-parent", msi_parent)?;
     }
     if let Some(dma_pool_phandle) = dma_pool_phandle {
         pci_node.set_prop("memory-region", dma_pool_phandle)?;
@@ -1085,6 +1123,7 @@ pub fn create_fdt(
     sbsa_uart_cfg: Option<(u64, u32, bool)>,
     virtio_mmio: &[(u64, u64, u32, bool)],
     mbi: Option<(u32, u32, u64)>,
+    gicv2m: bool,
 ) -> Result<()> {
     let mut fdt = Fdt::new(&[]);
     let mut phandles_key_cache = Vec::new();
@@ -1281,7 +1320,7 @@ pub fn create_fdt(
         dynamic_power_coefficient,
         cpu_frequencies.clone(),
     )?;
-    create_gic_node(&mut fdt, is_gicv3, num_cpus as u64, mbi)?;
+    let msi_parent = create_gic_node(&mut fdt, is_gicv3, num_cpus as u64, mbi, gicv2m)?;
     create_timer_node(&mut fdt, num_cpus)?;
     if use_pmu {
         create_pmu_node(&mut fdt, num_cpus)?;
@@ -1294,7 +1333,7 @@ pub fn create_fdt(
         create_virtio_mmio_node(&mut fdt, base, size, irq, edge)?;
     }
     create_psci_node(&mut fdt, &psci_version)?;
-    create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges, dma_pool_phandle, mbi.is_some())?;
+    create_pci_nodes(&mut fdt, pci_irqs, pci_cfg, pci_ranges, dma_pool_phandle, msi_parent)?;
     create_rtc_node(&mut fdt)?;
     create_gpio_node(&mut fdt)?;
     if tpm_crb_enabled {
@@ -1518,5 +1557,56 @@ mod tests {
 
         let symbols = fdt.get_node("/__symbols__").unwrap();
         assert_eq!(symbols.get_prop::<String>(TEST_SYMBOL).unwrap(), TEST_PATH);
+    }
+
+    #[test]
+    fn psci_compatible_v1_1() {
+        // The DT binding has no 1.1 string; PSCI 1.1 advertises 1.0 and 0.2.
+        assert_eq!(
+            psci_compatible(&PsciVersion::new(1, 1).unwrap()),
+            vec!["arm,psci-1.0", "arm,psci-0.2"]
+        );
+    }
+
+    #[test]
+    fn gic_v2m_frame_for_geniezone() {
+        let mut fdt = Fdt::new(&[]);
+        let msi_parent =
+            create_gic_node(&mut fdt, true, 4, Some((64, 64, 0x7000)), true).unwrap();
+        assert_eq!(msi_parent, Some(PHANDLE_GIC_V2M));
+
+        // The existing crosvm convention is kept for firmware that reads it.
+        let gic = fdt.get_node("/intc").unwrap();
+        assert_eq!(gic.get_prop::<Vec<u32>>("mbi-ranges").unwrap(), [64, 64]);
+        assert_eq!(gic.get_prop::<u64>("mbi-alias").unwrap(), 0x7000);
+        assert!(gic.get_prop::<()>("msi-controller").is_some());
+        assert!(gic.get_prop::<()>("ranges").is_some());
+
+        let v2m = fdt.get_node("/intc/v2m@7000").unwrap();
+        assert_eq!(
+            v2m.get_prop::<String>("compatible").unwrap(),
+            "arm,gic-v2m-frame"
+        );
+        assert!(v2m.get_prop::<()>("msi-controller").is_some());
+        // Parent #address-cells = #size-cells = 2.
+        assert_eq!(
+            v2m.get_prop::<Vec<u32>>("reg").unwrap(),
+            [0, 0x7000, 0, AARCH64_MBI_FRAME_SIZE as u32]
+        );
+        // Absolute INTIDs, as the GICv2m binding and ACPI SPIBase expect.
+        assert_eq!(v2m.get_prop::<u32>("arm,msi-base-spi").unwrap(), 64);
+        assert_eq!(v2m.get_prop::<u32>("arm,msi-num-spis").unwrap(), 64);
+        assert_eq!(v2m.get_prop::<u32>("phandle").unwrap(), PHANDLE_GIC_V2M);
+    }
+
+    #[test]
+    fn gunyah_gic_keeps_msi_parent_on_gic() {
+        let mut fdt = Fdt::new(&[]);
+        let msi_parent =
+            create_gic_node(&mut fdt, true, 2, Some((64, 32, 0x7000)), false).unwrap();
+        assert_eq!(msi_parent, Some(PHANDLE_GIC));
+        assert!(fdt.get_node("/intc/v2m@7000").is_none());
+        let gic = fdt.get_node("/intc").unwrap();
+        assert!(gic.get_prop::<()>("ranges").is_none());
     }
 }
