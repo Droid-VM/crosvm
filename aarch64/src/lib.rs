@@ -1228,20 +1228,6 @@ impl arch::LinuxArch for AArch64 {
                 base, window_top, window_top - base, plat_mmio_base
             );
             (base, window_top - base)
-        } else if matches!(vm.hypervisor_kind(), HypervisorKind::Geniezone) {
-            // GZVM does not forward stage-2 MMIO faults at high addresses.  On this kernel a
-            // read at 0x90000000 / 0x100000000 that is not backed by a memslot returns
-            // GZVM_EXIT_INTERNAL_ERROR, not GZVM_EXIT_MMIO; reads at 0x70000000 and below are
-            // forwarded normally.  A 64-bit PCI MMIO window above 4 GiB is therefore
-            // unreachable, and a guest whose 64-bit BARs land there (virtio-pci's modern BAR4
-            // is 64-bit) dies on first access.
-            //
-            // qemu-gzvm drops the high PCI MMIO window for the same reason (8b01bc65b): with
-            // no Mem64 range in the FDT, EDK2 reports no 64-bit aperture and degrades 64-bit
-            // BARs into the 32-bit window, and crosvm's own allocator retries a High allocation
-            // in Low when High is empty.  All PCI MMIO of a GZVM guest therefore lives in the
-            // low window (arch_memory_layout.pci_mem).
-            (0, 0)
         } else {
             // Place the 64-bit PCI MMIO window above 4GiB so firmware does not see a
             // single aperture that straddles the 32-bit boundary.

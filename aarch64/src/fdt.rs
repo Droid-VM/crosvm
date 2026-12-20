@@ -444,14 +444,18 @@ fn create_gic_node(
         // doorbell is at +0x40.  Windows firmware turns the same node into the MADT GIC MSI
         // Frame; mbi-ranges/mbi-alias stay for the older firmware path and for Gunyah.
         if gicv2m {
+            // Linux's of_address_to_resource() requires `ranges` on the parent `/intc`
+            // node to translate the child `v2m` frame's `reg` address; without it,
+            // gicv2m_of_init() fails with "Failed to allocate v2m resource".
+            intc_node.set_prop("ranges", ())?;
             let v2m_node = intc_node.subnode_mut(&format!("v2m@{frame:x}"))?;
             v2m_node.set_prop("compatible", "arm,gic-v2m-frame")?;
             v2m_node.set_prop("msi-controller", ())?;
             // Parent (the GIC node) has #address-cells = 2 and #size-cells = 2.
             let reg = [
-                0u32,
-                (frame & 0xffff_ffff) as u32,
-                0u32,
+                (frame >> 32) as u32,
+                frame as u32,
+                (AARCH64_MBI_FRAME_SIZE >> 32) as u32,
                 AARCH64_MBI_FRAME_SIZE as u32,
             ];
             v2m_node.set_prop("reg", &reg)?;
@@ -647,14 +651,13 @@ fn create_chosen_node(
         chosen_node.set_prop("droidvm,smbios-manufacturer", v.as_str())?;
     }
 
-    let mut rng = OsRng;
     let mut kaslr_seed_bytes = [0u8; 8];
-    rng.fill_bytes(&mut kaslr_seed_bytes);
+    rand::rng().fill_bytes(&mut kaslr_seed_bytes);
     let kaslr_seed = u64::from_le_bytes(kaslr_seed_bytes);
     chosen_node.set_prop("kaslr-seed", kaslr_seed)?;
 
     let mut rng_seed_bytes = [0u8; 256];
-    rng.fill_bytes(&mut rng_seed_bytes);
+    rand::rng().fill_bytes(&mut rng_seed_bytes);
     chosen_node.set_prop("rng-seed", &rng_seed_bytes)?;
 
     if let Some((initrd_addr, initrd_size)) = initrd {
@@ -1577,6 +1580,7 @@ mod tests {
         assert_eq!(gic.get_prop::<Vec<u32>>("mbi-ranges").unwrap(), [64, 64]);
         assert_eq!(gic.get_prop::<u64>("mbi-alias").unwrap(), 0x7000);
         assert!(gic.get_prop::<()>("msi-controller").is_some());
+        assert!(gic.get_prop::<()>("ranges").is_some());
 
         let v2m = fdt.get_node("/intc/v2m@7000").unwrap();
         assert_eq!(
@@ -1602,5 +1606,7 @@ mod tests {
             create_gic_node(&mut fdt, true, 2, Some((64, 32, 0x7000)), false).unwrap();
         assert_eq!(msi_parent, Some(PHANDLE_GIC));
         assert!(fdt.get_node("/intc/v2m@7000").is_none());
+        let gic = fdt.get_node("/intc").unwrap();
+        assert!(gic.get_prop::<()>("ranges").is_none());
     }
 }

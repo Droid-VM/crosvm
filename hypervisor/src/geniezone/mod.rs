@@ -463,26 +463,63 @@ mod guest_id_regs {
         hwcap & (1 << 11) != 0 // HWCAP_CPUID
     }
 
+    fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
+        let mut parts = release.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor_str: String = parts
+            .next()?
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let minor = minor_str.parse::<u32>().ok()?;
+        Some((major, minor))
+    }
+
+    fn host_kernel_version() -> Option<(u32, u32)> {
+        // SAFETY: utsname is plain old data; libc::uname writes a NUL-terminated release string.
+        let (rc, uts) = unsafe {
+            let mut uts: libc::utsname = std::mem::zeroed();
+            let rc = libc::uname(&mut uts);
+            (rc, uts)
+        };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: uts.release is a NUL-terminated C string populated by uname(2).
+        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }
+            .to_str()
+            .ok()?;
+        parse_kernel_version(release)
+    }
+
     /// The ID registers qemu-gzvm's GZVM_ID_REG_LIST writes, in the same order.  MIDR_EL1 and
     /// REVIDR_EL1 are not in that list: they are read-only to the guest and GZVM does not
     /// virtualise them (qemu-gzvm does not write them either).
     fn probe_host() -> Vec<(AArch64SysRegId, u64)> {
+        let kernel = host_kernel_version();
+        let at_least = |maj: u32, min: u32| kernel.is_some_and(|(m, n)| (m, n) >= (maj, min));
         let mut regs = Vec::with_capacity(16);
         read!(regs, 3, 0, 0, 4, 0, "S3_0_C0_C4_0"); // ID_AA64PFR0_EL1
         read!(regs, 3, 0, 0, 4, 1, "S3_0_C0_C4_1"); // ID_AA64PFR1_EL1
-        read!(regs, 3, 0, 0, 4, 4, "S3_0_C0_C4_4"); // ID_AA64ZFR0_EL1
-        read!(regs, 3, 0, 0, 4, 5, "S3_0_C0_C4_5"); // ID_AA64SMFR0_EL1
+        // ZFR0 and SMFR0 are unconditionally zeroed for the guest, so avoid trapping MRS
+        // on older kernels that do not emulate SVE/SME ID registers at EL0.
+        regs.push((ID_AA64ZFR0_EL1, 0));
+        regs.push((ID_AA64SMFR0_EL1, 0));
         read!(regs, 3, 0, 0, 5, 0, "S3_0_C0_C5_0"); // ID_AA64DFR0_EL1
         read!(regs, 3, 0, 0, 5, 1, "S3_0_C0_C5_1"); // ID_AA64DFR1_EL1
         read!(regs, 3, 0, 0, 5, 4, "S3_0_C0_C5_4"); // ID_AA64AFR0_EL1
         read!(regs, 3, 0, 0, 5, 5, "S3_0_C0_C5_5"); // ID_AA64AFR1_EL1
         read!(regs, 3, 0, 0, 6, 0, "S3_0_C0_C6_0"); // ID_AA64ISAR0_EL1
         read!(regs, 3, 0, 0, 6, 1, "S3_0_C0_C6_1"); // ID_AA64ISAR1_EL1
-        read!(regs, 3, 0, 0, 6, 2, "S3_0_C0_C6_2"); // ID_AA64ISAR2_EL1
+        if at_least(5, 15) {
+            read!(regs, 3, 0, 0, 6, 2, "S3_0_C0_C6_2"); // ID_AA64ISAR2_EL1
+        }
         read!(regs, 3, 0, 0, 7, 0, "S3_0_C0_C7_0"); // ID_AA64MMFR0_EL1
         read!(regs, 3, 0, 0, 7, 1, "S3_0_C0_C7_1"); // ID_AA64MMFR1_EL1
         read!(regs, 3, 0, 0, 7, 2, "S3_0_C0_C7_2"); // ID_AA64MMFR2_EL1
-        read!(regs, 3, 0, 0, 7, 3, "S3_0_C0_C7_3"); // ID_AA64MMFR3_EL1
+        if at_least(6, 2) {
+            read!(regs, 3, 0, 0, 7, 3, "S3_0_C0_C7_3"); // ID_AA64MMFR3_EL1
+        }
         read!(regs, 3, 3, 0, 0, 1, "S3_3_C0_C0_1"); // CTR_EL0
         regs
     }
@@ -545,13 +582,10 @@ mod guest_id_regs {
         } else if id == ID_AA64ZFR0_EL1 || id == ID_AA64SMFR0_EL1 {
             value = 0;
         } else if id == ID_AA64MMFR0_EL1 {
-            // Never advertise a physical address range larger than the VM's IPA space.
-            // Like qemu-gzvm, only raise PARANGE (a host reporting a smaller PARANGE is
-            // left alone).
-            let current = value & 0xfu64;
-            if parange > current {
-                value = (value & !0xfu64) | (parange & 0xfu64);
-            }
+            // Linux marks PARANGE as FTR_HIDDEN for EL0 MRS (reading 0), while a host
+            // exposing a larger PARANGE must still not exceed the VM's stage-2 IPA width.
+            // Override PARANGE directly with the VM's configured IPA encoding.
+            value = (value & !0xfu64) | (parange & 0xfu64);
         }
         value
     }
@@ -628,16 +662,16 @@ mod guest_id_regs {
         }
 
         #[test]
-        fn raises_parange_but_does_not_lower_it() {
-            // PARANGE is bits 3:0.  IPA 48 bits -> index 5.
+        fn sets_parange_to_vm_ipa() {
+            // PARANGE is bits 3:0.  EL0 MRS reads 0 (FTR_HIDDEN); IPA 48 bits -> index 5.
             assert_eq!(
                 masked_id_reg(ID_AA64MMFR0_EL1, 0x2000_0111_ff00_0000, 5),
                 0x2000_0111_ff00_0005
             );
-            // A host already reporting 6 (52 bits) is left alone even with a 40-bit VM.
+            // A host reporting 6 (52 bits) is clamped down to a 40-bit VM's index 2.
             assert_eq!(
                 masked_id_reg(ID_AA64MMFR0_EL1, 0x2000_0111_ff00_0006, 2),
-                0x2000_0111_ff00_0006
+                0x2000_0111_ff00_0002
             );
         }
 
@@ -659,6 +693,23 @@ mod guest_id_regs {
             assert_eq!(parange_index(48), 5);
             assert_eq!(parange_index(52), 6);
             assert_eq!(parange_index(64), 6);
+        }
+
+        #[test]
+        fn parses_android_kernel_versions() {
+            assert_eq!(
+                parse_kernel_version("5.10.209-android12-9-00001-g12345"),
+                Some((5, 10))
+            );
+            assert_eq!(
+                parse_kernel_version("5.15.148-android13-8"),
+                Some((5, 15))
+            );
+            assert_eq!(
+                parse_kernel_version("6.6.30-android15-8-gabcdef"),
+                Some((6, 6))
+            );
+            assert_eq!(parse_kernel_version("6.12-rc1"), Some((6, 12)));
         }
     }
 }
