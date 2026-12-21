@@ -127,7 +127,10 @@ impl BusDevice for Pflash {
         let offset = info.offset;
         match &self.state {
             State::ReadArray => {
-                if offset + data.len() as u64 >= self.image_size {
+                if offset
+                    .checked_add(data.len() as u64)
+                    .map_or(true, |end| end > self.image_size)
+                {
                     error!("pflash read request beyond disk");
                     return;
                 }
@@ -344,7 +347,16 @@ impl Suspendable for Pflash {
     }
 
     fn sleep(&mut self) -> anyhow::Result<()> {
-        // TODO(schuffelen): Flush the disk after lifting flush() from AsyncDisk to DiskFile
+        #[cfg(unix)]
+        for fd in self.image.as_raw_descriptors() {
+            // SAFETY: fd is borrowed from self.image for the duration of fsync.
+            if unsafe { libc::fsync(fd) } != 0 {
+                error!(
+                    "failed to fsync pflash on sleep: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
         Ok(())
     }
 

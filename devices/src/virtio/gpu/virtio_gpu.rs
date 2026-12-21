@@ -1260,6 +1260,21 @@ impl VirtioGpuScanout {
     }
 }
 
+/// Linear boot framebuffer captured when UEFI resets virtio-gpu on ExitBootServices.
+/// Polled at ~12 Hz while the worker is parked in `Inactive` so Windows `bootgfx` /
+/// `BasicDisplay.sys` and other GOP framebuffer consumers remain visible until the
+/// guest OS GPU driver re-activates virtio-gpu.
+struct BootLinearFb {
+    width: u32,
+    height: u32,
+    stride: u32,
+    fourcc: u32,
+    iovecs: Vec<(GuestAddress, usize)>,
+    surface_id: Option<u32>,
+    staging: Vec<u8>,
+    last_hash: Option<u64>,
+}
+
 /// Handles functionality related to displays, input events and hypervisor memory management.
 pub struct VirtioGpu {
     display: Rc<RefCell<GpuDisplay>>,
@@ -1278,6 +1293,7 @@ pub struct VirtioGpu {
     /// Deliberately NOT snapshot'd: a fence outstanding across a snapshot degrades to the
     /// synchronous completion the pre-fence code always had.
     pending_flip_fence: Option<base::SafeDescriptor>,
+    boot_linear_fb: Option<BootLinearFb>,
 }
 
 // Only the 2D mode is supported. Notes on `VirtioGpu` fields:
@@ -1417,6 +1433,7 @@ impl VirtioGpu {
             udmabuf_driver,
             deferred_snapshot_load: None,
             pending_flip_fence: None,
+            boot_linear_fb: None,
             snapshot_scratch_directory,
         })
     }
@@ -2712,7 +2729,153 @@ impl VirtioGpu {
     /// the rutabaga render server alive so re-init is instant. Lets a guest that takes the device
     /// over from another one (UEFI firmware -> OS) recreate resource ids from scratch -- rutabaga
     /// rejects a duplicate resource id otherwise.
+    pub fn has_boot_linear_fb(&self) -> bool {
+        self.boot_linear_fb.is_some()
+    }
+
+    pub fn stop_boot_linear_fb(&mut self) {
+        if let Some(mut fb) = self.boot_linear_fb.take() {
+            if let Some(surface_id) = fb.surface_id.take() {
+                self.display.borrow_mut().release_surface(surface_id);
+            }
+        }
+    }
+
+    pub fn poll_boot_linear_fb(&mut self, mem: &GuestMemory) {
+        let fb = match self.boot_linear_fb.as_mut() {
+            Some(fb) => fb,
+            None => return,
+        };
+        if !self.display.borrow().has_consumer() {
+            return;
+        }
+        // Gunyah Protected safety (M3): when SharedFramebuffer / protected non-RAM pools
+        // are present alongside lent GuestMemoryRegion, ensure every iovec stays inside a
+        // non-lent region (never touch lent GuestMemoryRegion under protected Gunyah).
+        let has_shared_fb = mem
+            .regions()
+            .any(|r| r.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer);
+        if has_shared_fb {
+            let all_shared = fb.iovecs.iter().all(|&(addr, len)| {
+                let end = match addr.0.checked_add(len as u64) {
+                    Some(e) => e,
+                    None => return false,
+                };
+                mem.regions().any(|r| {
+                    r.options.purpose != vm_memory::MemoryRegionPurpose::GuestMemoryRegion
+                        && addr.0 >= r.guest_addr.0
+                        && end <= r.guest_addr.0.saturating_add(r.size as u64)
+                })
+            });
+            if !all_shared {
+                warn!("gpu boot linear fb: iovecs outside shared region under protected Gunyah; disabling poller");
+                self.stop_boot_linear_fb();
+                return;
+            }
+        }
+
+        let total = (fb.stride as usize).saturating_mul(fb.height as usize);
+        if total == 0 || total > 64 * 1024 * 1024 {
+            self.stop_boot_linear_fb();
+            return;
+        }
+        if fb.staging.len() != total {
+            fb.staging.resize(total, 0);
+        }
+        let mut off = 0usize;
+        for &(addr, len) in &fb.iovecs {
+            if off >= total {
+                break;
+            }
+            let take = len.min(total - off);
+            if mem
+                .read_exact_at_addr(&mut fb.staging[off..off + take], addr)
+                .is_err()
+            {
+                return;
+            }
+            off += take;
+        }
+        if off < total {
+            fb.staging[off..total].fill(0);
+        }
+
+        // Fast FNV-1a dirty check (step by 16 bytes for speed on 1080p+ frames).
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for chunk in fb.staging.chunks(16) {
+            let mut word = [0u8; 8];
+            let n = chunk.len().min(8);
+            word[..n].copy_from_slice(&chunk[..n]);
+            hash ^= u64::from_le_bytes(word);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        if fb.last_hash == Some(hash) && fb.surface_id.is_some() {
+            return;
+        }
+
+        let mut display = self.display.borrow_mut();
+        let surface_id = match fb.surface_id {
+            Some(id) => id,
+            None => {
+                let params = DisplayParameters::default_with_mode(DisplayMode::Windowed(
+                    fb.width, fb.height,
+                ));
+                match display.create_surface(None, Some(0), &params, SurfaceType::Scanout) {
+                    Ok(id) => {
+                        fb.surface_id = Some(id);
+                        id
+                    }
+                    Err(e) => {
+                        warn!("gpu boot linear fb: failed to create surface: {:?}", e);
+                        return;
+                    }
+                }
+            }
+        };
+        let frame = ScanoutFrame {
+            bytes: &fb.staging,
+            stride: fb.stride,
+            width: fb.width,
+            height: fb.height,
+            fourcc: fb.fourcc,
+            damage: Damage::Full,
+        };
+        let _ = display.present_frame(surface_id, &frame);
+        fb.last_hash = Some(hash);
+    }
+
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.stop_boot_linear_fb();
+        // Snapshot scanout 0's linear backing before releasing UEFI resources so
+        // ExitBootServices -> WDDM handoff keeps displaying bootgfx / BasicDisplay.
+        if let Some(scanout) = self.scanouts.get(&0) {
+            if let Some(res_id) = scanout.resource_id {
+                if let Some(res) = self.resources.get(&res_id.get()) {
+                    if let Some(iovecs) = &res.backing_iovecs {
+                        let w = scanout.width;
+                        let h = scanout.height;
+                        if !iovecs.is_empty() && w > 0 && h > 0 && w <= 4096 && h <= 4096 {
+                            let stride = w.saturating_mul(4);
+                            info!(
+                                "gpu reset: preserving boot linear fb {}x{} ({} iovecs) for post-ExitBootServices polling",
+                                w, h, iovecs.len()
+                            );
+                            self.boot_linear_fb = Some(BootLinearFb {
+                                width: w,
+                                height: h,
+                                stride,
+                                // UEFI GOP PixelBlueGreenRedReserved8BitPerColor = XRGB8888 (B,G,R,X in memory)
+                                fourcc: u32::from_le_bytes(*b"XR24"),
+                                iovecs: iovecs.clone(),
+                                surface_id: None,
+                                staging: Vec::new(),
+                                last_hash: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         for scanout in self.scanouts.values_mut() {
             scanout.resource_id = None;
             // Drop the previous guest's surface: update_scanout_resource() only recreates a

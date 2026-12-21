@@ -1447,6 +1447,7 @@ struct Worker {
     #[cfg(windows)]
     gpu_display_wait_descriptor_ctrl_rd: RecvTube,
     activation_resources: Option<GpuActivationResources>,
+    boot_fb_mem: Option<GuestMemory>,
 }
 
 #[derive(Copy, Clone)]
@@ -1532,6 +1533,7 @@ impl Worker {
             #[cfg(windows)]
             gpu_display_wait_descriptor_ctrl_rd,
             activation_resources: None,
+            boot_fb_mem: None,
         })
     }
 
@@ -1547,11 +1549,31 @@ impl Worker {
         // simplefb screen has its own exporter to paint it on. This device's screen keeps the
         // last frame the firmware put there, and nothing about that is this thread's to fix.
         loop {
-            let request = match self.request_receiver.recv() {
-                Ok(r) => r,
-                Err(_) => {
-                    info!("virtio gpu worker connection ended, exiting.");
-                    return;
+            let request = if self.state.virtio_gpu.has_boot_linear_fb() {
+                match self
+                    .request_receiver
+                    .recv_timeout(std::time::Duration::from_millis(80))
+                {
+                    Ok(r) => r,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(mem) = &self.boot_fb_mem {
+                            self.state.virtio_gpu.poll_boot_linear_fb(mem);
+                            let _ = self.state.virtio_gpu.process_display();
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        info!("virtio gpu worker connection ended, exiting.");
+                        return;
+                    }
+                }
+            } else {
+                match self.request_receiver.recv() {
+                    Ok(r) => r,
+                    Err(_) => {
+                        info!("virtio gpu worker connection ended, exiting.");
+                        return;
+                    }
                 }
             };
 
@@ -1599,6 +1621,8 @@ impl Worker {
     }
 
     fn on_activate(&mut self, request: WorkerActivateRequest) -> anyhow::Result<()> {
+        self.state.virtio_gpu.stop_boot_linear_fb();
+        self.boot_fb_mem = None;
         self.fence_handler_resources
             .lock()
             .replace(FenceHandlerActivationResources {
@@ -1640,6 +1664,8 @@ impl Worker {
     }
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
+        // Retain GuestMemory for post-ExitBootServices boot linear FB polling (if active).
+        self.boot_fb_mem = self.activation_resources.as_ref().map(|r| r.mem.clone());
         // Deactivate without tearing down: release the virtqueues/interrupt and the fence
         // handler's activation resources, but keep the worker thread + rutabaga/render server
         // alive so the next activate() succeeds. (rutabaga is intentionally NOT suspended here --
