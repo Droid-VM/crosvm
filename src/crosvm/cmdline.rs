@@ -1760,7 +1760,8 @@ pub struct RunCommand {
     #[argh(option, from_str_fn(parse_mmio_address_range))]
     #[serde(skip)] // TODO(b/255223604)
     #[merge(strategy = overwrite_option)]
-    /// MMIO address ranges
+    /// comma-separated START-END MMIO address ranges; the low and high MMIO
+    /// allocators are intersected with these ranges
     pub mmio_address_range: Option<Vec<AddressRange>>,
 
     #[argh(option, arg_name = "PATH")]
@@ -4148,6 +4149,7 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.host_cpu_topology = cmd.host_cpu_topology.unwrap_or_default();
 
         cfg.pci_config = cmd.pci.unwrap_or_default();
+        cfg.mmio_address_ranges = cmd.mmio_address_range.unwrap_or_default();
 
         cfg.smbios = cmd.smbios.unwrap_or_default();
 
@@ -4369,6 +4371,23 @@ mod tests {
                 String::from("fourthparam"),
             ]
         );
+    }
+
+    #[test]
+    fn mmio_address_range_forwarded_to_config() {
+        let cmd = RunCommand {
+            kernel: Some("/path/to/kernel".into()),
+            mmio_address_range: Some(vec![AddressRange::from_start_and_end(
+                0x1000_0000,
+                0x2fff_ffff,
+            )]),
+            ..Default::default()
+        };
+
+        let cfg = super::super::config::Config::try_from(cmd).unwrap();
+        assert_eq!(cfg.mmio_address_ranges.len(), 1);
+        assert_eq!(cfg.mmio_address_ranges[0].start, 0x1000_0000);
+        assert_eq!(cfg.mmio_address_ranges[0].end, 0x2fff_ffff);
     }
 
     #[test]
