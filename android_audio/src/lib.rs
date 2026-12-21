@@ -326,6 +326,7 @@ extern "C" {
     fn AAudioStream_getPerformanceMode(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_getFramesPerBurst(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_requestStart(stream: *mut AAudioStream) -> AaudioResultT;
+    fn AAudioStream_requestStop(stream: *mut AAudioStream) -> AaudioResultT;
     fn AAudioStream_getState(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_waitForStateChange(
         stream: *mut AAudioStream,
@@ -469,7 +470,11 @@ impl AAudioStreamPtr {
         if idle && !self.stream_ptr.is_null() {
             // SAFETY: the pointer came from AAudioStreamBuilder_openStream and is closed once.
             unsafe {
-                AAudioStream_close(self.stream_ptr);
+                let _ = AAudioStream_requestStop(self.stream_ptr);
+                let close_res = AAudioStream_close(self.stream_ptr);
+                if close_res != AAUDIO_OK {
+                    warn!("host audio endpoint idle close returned {}", close_res);
+                }
             }
             self.stream_ptr = std::ptr::null_mut();
         }
@@ -499,8 +504,19 @@ impl AAudioStreamPtr {
                     }
                 );
             }
-            Err(_) => {
-                // Expected while the endpoint is absent; mark_lost already said so once.
+            Err(e) => {
+                if !self.reported_lost {
+                    warn!(
+                        "host audio endpoint {} failed to reopen: {}",
+                        if self.open.host_key.is_empty() {
+                            "(platform routing)"
+                        } else {
+                            &self.open.host_key
+                        },
+                        e
+                    );
+                    self.reported_lost = true;
+                }
             }
         }
     }

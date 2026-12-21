@@ -384,6 +384,17 @@ impl StreamInfo {
         if self.just_reset {
             return Ok(());
         }
+        if matches!(
+            self.state,
+            VIRTIO_SND_R_PCM_STOP | VIRTIO_SND_R_PCM_PREPARE | VIRTIO_SND_R_PCM_RELEASE
+        ) {
+            warn!(
+                "[Card {}] Ignoring redundant PCM STOP in {} state",
+                self.card_index,
+                get_virtio_snd_r_pcm_cmd_name(self.state),
+            );
+            return Ok(());
+        }
         if self.state != VIRTIO_SND_R_PCM_START {
             error!(
                 "[Card {}] Invalid PCM state transition from {} to {}",
@@ -404,6 +415,14 @@ impl StreamInfo {
     /// Releases the stream, putting it into [`VIRTIO_SND_R_PCM_RELEASE`] state.
     pub async fn release(&mut self) -> Result<(), Error> {
         if self.just_reset {
+            return Ok(());
+        }
+        if self.state == VIRTIO_SND_R_PCM_RELEASE {
+            warn!(
+                "[Card {}] Ignoring redundant PCM RELEASE in {} state",
+                self.card_index,
+                get_virtio_snd_r_pcm_cmd_name(self.state),
+            );
             return Ok(());
         }
         if self.state != VIRTIO_SND_R_PCM_PREPARE && self.state != VIRTIO_SND_R_PCM_STOP {
@@ -624,8 +643,8 @@ mod tests {
         stream_start(new_stream_prepare(), &ex, true, VIRTIO_SND_R_PCM_START);
         stream_release(new_stream_prepare(), &ex, true, VIRTIO_SND_R_PCM_RELEASE);
 
-        // Invalid transition to: {STOP}
-        stream_stop(new_stream_prepare(), &ex, false, VIRTIO_SND_R_PCM_PREPARE);
+        // Idempotent no-op transition to: {STOP} (state unchanged)
+        stream_stop(new_stream_prepare(), &ex, true, VIRTIO_SND_R_PCM_PREPARE);
     }
 
     #[test]
@@ -663,10 +682,11 @@ mod tests {
         stream_start(new_stream_stop(), &ex, true, VIRTIO_SND_R_PCM_START);
         stream_release(new_stream_stop(), &ex, true, VIRTIO_SND_R_PCM_RELEASE);
 
-        // Invalid transition to: {SET_PARAMS, PREPARE, STOP}
+        // Invalid transition to: {SET_PARAMS, PREPARE}
         stream_set_params(new_stream_stop(), &ex, false, VIRTIO_SND_R_PCM_STOP);
         stream_prepare(new_stream_stop(), &ex, false, VIRTIO_SND_R_PCM_STOP);
-        stream_stop(new_stream_stop(), &ex, false, VIRTIO_SND_R_PCM_STOP);
+        // Idempotent no-op transition to: {STOP} (state unchanged)
+        stream_stop(new_stream_stop(), &ex, true, VIRTIO_SND_R_PCM_STOP);
     }
 
     #[test]
@@ -683,10 +703,11 @@ mod tests {
         stream_set_params(new_stream_release(), &ex, true, VIRTIO_SND_R_PCM_SET_PARAMS);
         stream_prepare(new_stream_release(), &ex, true, VIRTIO_SND_R_PCM_PREPARE);
 
-        // Invalid transition to: {START, STOP, RELEASE}
+        // Invalid transition to: {START}
         stream_start(new_stream_release(), &ex, false, VIRTIO_SND_R_PCM_RELEASE);
-        stream_stop(new_stream_release(), &ex, false, VIRTIO_SND_R_PCM_RELEASE);
-        stream_release(new_stream_release(), &ex, false, VIRTIO_SND_R_PCM_RELEASE);
+        // Idempotent no-op transitions to: {STOP, RELEASE} (state unchanged)
+        stream_stop(new_stream_release(), &ex, true, VIRTIO_SND_R_PCM_RELEASE);
+        stream_release(new_stream_release(), &ex, true, VIRTIO_SND_R_PCM_RELEASE);
     }
 
     #[test]
