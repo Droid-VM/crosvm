@@ -96,6 +96,12 @@ fn read_power_data(battery: &Option<PathBuf>, external: &[PathBuf]) -> PowerData
                 .map(|c| c.unsigned_abs() as u32)
                 .unwrap_or(0),
             charge_counter: read_u32(dir, "charge_counter").unwrap_or(0),
+            charge_full_design: read_u32(dir, "charge_full_design").unwrap_or(0),
+            // Never substitute the cutoff or charging limit for nominal voltage.
+            voltage_design: read_u32(dir, "voltage_design")
+                .filter(|v| *v > 0)
+                .or_else(|| read_u32(dir, "voltage_nominal"))
+                .unwrap_or(0),
             charge_full: read_u32(dir, "charge_full")
                 .or_else(|| read_u32(dir, "charge_full_design"))
                 .unwrap_or(0),

@@ -16,6 +16,7 @@ use super::protocol::VirtioGpuResult;
 use crate::virtio::gpu::GpuDisplayParameters;
 
 const EDID_DATA_LENGTH: usize = 128;
+const DISPLAY_SERIAL_NUMBER: u32 = 2;
 const DEFAULT_HORIZONTAL_BLANKING: u16 = 560;
 const DEFAULT_VERTICAL_BLANKING: u16 = 50;
 const DEFAULT_HORIZONTAL_FRONT_PORCH: u16 = 64;
@@ -39,9 +40,8 @@ const MILLIMETERS_PER_INCH: f32 = 25.4;
 /// and to allow us to configure the resolution and refresh rate (via the preferred timing mode
 /// pixel clock).
 ///
-/// The EDID spec defines a number of methods to provide mode information, but in priority order the
-/// "detailed" timing information is first, so we provide a single block of detailed timing
-/// information and no other form of timing information.
+/// The preferred mode uses a detailed timing descriptor. The base block also includes the
+/// standard modes and the monitor name, range limits and serial number descriptors.
 #[repr(C)]
 pub struct EdidBytes {
     bytes: [u8; EDID_DATA_LENGTH],
@@ -62,8 +62,18 @@ impl EdidBytes {
         let block0 = &mut edid[54..72];
         populate_detailed_timing(block0, info);
 
-        let block1 = &mut edid[72..90];
-        populate_display_name(block1);
+        populate_display_name(&mut edid[72..90]);
+        populate_range_limits(&mut edid[90..108], info);
+        // A second detailed timing with the axes swapped. Windows only offers a display
+        // orientation when a mode of the rotated size exists; without it the rotation
+        // controls stay disabled, so the guest never tells the host its desktop is sideways.
+        let mut portrait = *info;
+        portrait.resolution = Resolution::new(info.height(), info.width());
+        core::mem::swap(&mut portrait.horizontal_blanking, &mut portrait.vertical_blanking);
+        core::mem::swap(&mut portrait.horizontal_front, &mut portrait.vertical_front);
+        core::mem::swap(&mut portrait.horizontal_sync, &mut portrait.vertical_sync);
+        core::mem::swap(&mut portrait.width_millimeters, &mut portrait.height_millimeters);
+        populate_detailed_timing(&mut edid[108..126], &portrait);
 
         calculate_checksum(&mut edid);
 
@@ -174,6 +184,10 @@ impl DisplayInfo {
         self.refresh_rate as u64 * self.total_pixels() / 10000
     }
 
+    fn encoded_pixel_clock_10khz(&self) -> u16 {
+        ((self.pixel_clock_10khz() + 5) / 10 * 10).min(MAX_PIXEL_CLOCK_10KHZ) as u16
+    }
+
     /// Keep the pixel clock inside the u16 the detailed timing descriptor has for it. With the
     /// default blanking a mode like 2772x1280@165 needs 731 MHz; the old u16 cast wrapped that to
     /// 75 MHz, which decodes to 17 Hz -- out of the guest KMD's accepted range, so it silently
@@ -235,6 +249,44 @@ fn populate_display_name(edid_block: &mut [u8]) {
     edid_block[5..].clone_from_slice("CrosvmDisplay".as_bytes());
 }
 
+fn populate_range_limits(block: &mut [u8], info: &DisplayInfo) {
+    let clock_10khz = info.encoded_pixel_clock_10khz() as u64;
+    let horizontal_total = u64::from(info.width()) + u64::from(info.horizontal_blanking);
+
+    // The limits include both the listed 60 Hz standard modes and the actual
+    // advertised preferred mode, after the descriptor's clock rounding.
+    let min_vertical = (clock_10khz * 10_000 / info.total_pixels()).clamp(1, 60);
+    let max_vertical = (clock_10khz * 10_000).div_ceil(info.total_pixels()).clamp(60, 510);
+    let min_horizontal = (clock_10khz * 10 / horizontal_total).clamp(1, 30);
+    let max_horizontal = (clock_10khz * 10).div_ceil(horizontal_total).clamp(160, 510);
+    let max_clock = clock_10khz.div_ceil(1_000).max(30); // 10 MHz units.
+
+    block.fill(b' ');
+    block[..5].copy_from_slice(&[0, 0, 0, 0xfd, 0]);
+    block[5] = min_vertical as u8;
+    block[7] = min_horizontal as u8;
+    block[9] = max_clock as u8;
+    block[10] = 1; // Range limits only. The virtual monitor lists discrete modes.
+    block[11] = b'\n';
+    if max_vertical > 255 {
+        block[4] |= 1 << 1;
+    }
+    if max_horizontal > 255 {
+        block[4] |= 1 << 3;
+    }
+    block[6] = (max_vertical - if max_vertical > 255 { 255 } else { 0 }) as u8;
+    block[8] = (max_horizontal - if max_horizontal > 255 { 255 } else { 0 }) as u8;
+}
+
+fn populate_serial_number(block: &mut [u8]) {
+    block.fill(b' ');
+    block[..5].copy_from_slice(&[0, 0, 0, 0xff, 0]);
+    // Match the numeric serial already exposed in the base block.
+    let serial = format!("DROIDVM-{DISPLAY_SERIAL_NUMBER:04}");
+    block[5..5 + serial.len()].copy_from_slice(serial.as_bytes());
+    block[5 + serial.len()] = b'\n';
+}
+
 fn populate_detailed_timing(edid_block: &mut [u8], info: &DisplayInfo) {
     assert_eq!(edid_block.len(), 18);
 
@@ -277,7 +329,7 @@ fn populate_detailed_timing(edid_block: &mut [u8], info: &DisplayInfo) {
     //
     // Round to nearest 100khz. `DisplayInfo::fit_pixel_clock` already made sure the value fits
     // in the u16 field; the clamp only guards the rounding from pushing 65535 past the top.
-    let clock = ((info.pixel_clock_10khz() + 5) / 10 * 10).min(MAX_PIXEL_CLOCK_10KHZ) as u16;
+    let clock = info.encoded_pixel_clock_10khz();
     edid_block[0..2].copy_from_slice(&clock.to_le_bytes());
 
     let width_lsb: u8 = (info.width() & 0xFF) as u8;
@@ -360,11 +412,10 @@ fn populate_header(edid: &mut [u8]) {
         .fold(0u16, |res, lsb| (res << 5) | (lsb as u16));
     edid[8..10].copy_from_slice(&manufacturer_id.to_be_bytes());
 
-    let manufacture_product_id: u16 = 1;
+    let manufacture_product_id: u16 = 0x0D7D;
     edid[10..12].copy_from_slice(&manufacture_product_id.to_le_bytes());
 
-    let serial_id: u32 = 1;
-    edid[12..16].copy_from_slice(&serial_id.to_le_bytes());
+    edid[12..16].copy_from_slice(&DISPLAY_SERIAL_NUMBER.to_le_bytes());
 
     let manufacture_week: u8 = 8;
     edid[16] = manufacture_week;
@@ -377,14 +428,14 @@ fn populate_header(edid: &mut [u8]) {
 // than the 4 detailed timing modes.
 fn populate_standard_timings(edid: &mut [u8]) -> VirtioGpuResult {
     let resolutions = [
-        Resolution::new(1440, 900),
+        Resolution::new(1920, 1080),
+        Resolution::new(1280, 720),
         Resolution::new(1600, 900),
-        Resolution::new(800, 600),
-        Resolution::new(1680, 1050),
-        Resolution::new(1856, 1392),
-        Resolution::new(1280, 1024),
-        Resolution::new(1400, 1050),
         Resolution::new(1920, 1200),
+        Resolution::new(1680, 1050),
+        Resolution::new(1440, 900),
+        Resolution::new(1280, 1024),
+        Resolution::new(800, 600),
     ];
 
     // Index 0 is horizontal pixels / 8 - 31

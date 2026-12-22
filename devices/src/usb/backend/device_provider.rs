@@ -95,6 +95,10 @@ impl DeviceProvider {
                 if let Err(e) = inner.attach_virtual_camera() {
                     error!("failed to attach the virtual UVC camera: {}", e);
                 }
+                #[cfg(target_os = "android")]
+                if std::env::var_os("DROIDVM_HID_SENSOR").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    inner.attach_accelerometer();
+                }
                 *self = DeviceProvider::Started { inner };
                 Ok(())
             }
@@ -187,6 +191,24 @@ impl ProviderInner {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    fn attach_accelerometer(&self) {
+        use crate::usb::backend::device::BackendDeviceType;
+        use crate::usb::backend::hid_sensor::HidSensor;
+
+        let state = DeviceState::new(self.fail_handle.clone(), self.job_queue.clone());
+        match HidSensor::new(state) {
+            Ok(sensor) => {
+                let device = Arc::new(Mutex::new(BackendDeviceType::HidSensor(sensor)));
+                match self.usb_hub.connect_backend(device) {
+                    Ok(port) => info!("usb: virtual HID accelerometer on port {port}"),
+                    Err(error) => base::warn!("usb: could not attach HID accelerometer: {error}"),
+                }
+            }
+            Err(error) => base::warn!("usb: Android accelerometer unavailable: {error}"),
+        }
     }
 
     fn handle_attach_device(&self, usb_file: File) -> UsbControlResult {

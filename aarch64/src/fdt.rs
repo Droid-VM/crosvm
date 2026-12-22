@@ -970,6 +970,7 @@ fn create_tpm_crb_node(fdt: &mut Fdt, shared_buf: Option<(u64, u64)>) -> Result<
 pub struct SimplefbDtConfig {
     pub addr: u64,
     pub size: u64,
+    pub pci_bar: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
@@ -994,6 +995,10 @@ fn create_simplefb_node(fdt: &mut Fdt, cfg: &SimplefbDtConfig, has_resv: bool) -
     fb_node.set_prop("stride", cfg.stride)?;
     fb_node.set_prop("format", cfg.format.as_str())?;
     fb_node.set_prop("status", "okay")?;
+    if cfg.pci_bar.is_some() {
+        // The shim publishes the real address only after accepting the parcel.
+        fb_node.set_prop("droidvm,pci-framebuffer", 0u64)?;
+    }
     if has_resv {
         fb_node.set_prop("memory-region", PHANDLE_SIMPLEFB_RESERVED)?;
     }

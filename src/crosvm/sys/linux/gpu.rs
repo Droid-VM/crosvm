@@ -95,6 +95,7 @@ pub fn get_gpu_cache_info<'a>(
 pub fn create_gpu_device(
     cfg: &Config,
     guest_memory: &vm_memory::GuestMemory,
+    gunyah: bool,
     exit_evt_wrtube: &SendTube,
     gpu_control_tube: Tube,
     resource_bridges: Vec<Tube>,
@@ -360,6 +361,26 @@ pub fn create_gpu_device(
         &cfg.wayland_socket_paths,
         cfg.gpu_cgroup_path.as_ref(),
     );
+    let gpu_has_exporter = !cfg.wayland_socket_paths.is_empty();
+    #[cfg(feature = "android_display")]
+    let gpu_has_exporter = gpu_has_exporter || cfg.android_display_service_for(DisplayScreen::Gpu0).is_some();
+    #[cfg(feature = "vnc")]
+    let gpu_has_exporter = gpu_has_exporter || cfg.vnc_server_for(DisplayScreen::Gpu0).is_some();
+    if let Some(fb) = cfg.simplefb.as_ref().filter(|fb| fb.gpu_boot_display) {
+        let region = guest_memory.regions()
+            .find(|region| region.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer)
+            .context("missing GPU boot framebuffer")?;
+        if gunyah && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping) {
+            dev.reserve_boot_framebuffer_bar_tail(region.size);
+        }
+        if gpu_has_exporter {
+            dev.set_boot_framebuffer(
+                guest_memory.clone(), region.guest_addr, fb.width, fb.height,
+                arch::simplefb_stride(fb.width, &fb.format), region.size,
+            )?;
+        }
+    }
+
     // Device creation precedes Arch::build_vm, which exports the renderer's
     // arena environment. Read the already constructed VM layout directly;
     // inherited environment must never choose the GPA advertised to the guest.

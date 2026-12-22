@@ -38,6 +38,9 @@ pub struct BatteryData {
     pub charge_counter: u32,
     /// Battery full charge counter in microampere hours.
     pub charge_full: u32,
+    /// Design charge in uAh and nominal voltage in uV. Zero means unknown.
+    pub charge_full_design: u32,
+    pub voltage_design: u32,
 }
 
 #[derive(Clone, Copy, Debug)]

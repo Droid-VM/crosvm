@@ -412,9 +412,13 @@ impl VirtioPciDevice {
                 PciClassCode::NetworkController,
                 &PciNetworkControllerSubclass::Other as &dyn PciSubclass,
             ),
+            // Report a VGA-compatible display controller (class 0x0300) instead of
+            // "other display controller" (0x0380). Windows only hands the boot
+            // display over to a VGA-compatible adapter; with 0x0380 it keeps a
+            // Basic Display adapter around as a second phantom monitor.
             DeviceType::Gpu => (
                 PciClassCode::DisplayController,
-                &PciDisplaySubclass::Other as &dyn PciSubclass,
+                &PciDisplaySubclass::VgaCompatibleController as &dyn PciSubclass,
             ),
             DeviceType::Input => (
                 PciClassCode::InputDevice,
@@ -1133,7 +1137,11 @@ where
             SharedMemoryPrepareType::DynamicPerMapping
         };
 
-        let vm_requester = Box::new(VmRequester::new(vm_memory_client, alloc, prepare_type));
+        let mut requester = VmRequester::new(vm_memory_client, alloc, prepare_type);
+        if region.length < config.size() {
+            requester.mapping_limit = Some(region.length);
+        }
+        let vm_requester = Box::new(requester);
         virtio_pci_device
             .device
             .set_shared_memory_mapper(vm_requester);
@@ -1514,6 +1522,7 @@ struct VmRequester {
     mappings: BTreeMap<u64, VmMemoryRegionId>,
     prepare_type: SharedMemoryPrepareType,
     prepared: bool,
+    mapping_limit: Option<u64>,
 }
 
 impl VmRequester {
@@ -1528,6 +1537,7 @@ impl VmRequester {
             mappings: BTreeMap::new(),
             prepare_type,
             prepared: false,
+            mapping_limit: None,
         }
     }
 }
@@ -1592,6 +1602,23 @@ impl SharedMemoryMapper for VmRequester {
         cache: MemCacheType,
         vm_accept: VmAccept,
     ) -> anyhow::Result<Option<u32>> {
+        if let Some(limit) = self.mapping_limit {
+            let size = match &source {
+                VmMemorySource::SharedMemory(shm) => shm.size(),
+                VmMemorySource::Descriptor { size, .. }
+                | VmMemorySource::Vulkan { size, .. }
+                | VmMemorySource::ExternalMapping { size, .. } => *size,
+            };
+            let page_size = base::pagesize() as u64;
+            let aligned_size = size.checked_add(page_size - 1)
+                .map(|rounded| rounded & !(page_size - 1))
+                .context("blob mapping size overflow")?;
+            anyhow::ensure!(
+                offset.checked_add(aligned_size).is_some_and(|end| end <= limit),
+                "blob mapping exceeds the advertised shared memory region"
+            );
+        }
+
         if !self.prepared {
             if let SharedMemoryPrepareType::SingleMappingOnFirst(prepare_cache_type) =
                 self.prepare_type

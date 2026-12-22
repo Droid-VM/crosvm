@@ -29,6 +29,15 @@ mod virtio_mmio_device;
 mod virtio_pci_common_config;
 mod virtio_pci_device;
 
+/// Offset of the boot framebuffer in the existing GPU host-visible BAR.
+pub fn gpu_boot_framebuffer_offset(bar_size: u64, framebuffer_size: u64) -> Option<u64> {
+    let reserve = framebuffer_size.checked_next_power_of_two()?;
+    let offset = bar_size.checked_sub(reserve)?;
+    // The PCI transport rounds the advertised shared memory size up to the BAR
+    // size. Keep that rounded size, so firmware sees the same resource layout.
+    (offset.checked_next_power_of_two()? == bar_size).then_some(offset)
+}
+
 pub mod block;
 pub mod console;
 #[cfg(feature = "gpu")]

@@ -27,7 +27,7 @@
 pub const SHIM_HEADER_MAGIC: u64 = 0x4d53_4856_554d_5644;
 /// "MVSHANDO", little-endian.
 pub const SHIM_HANDOFF_MAGIC: u64 = 0x4f44_4e41_4853_564d;
-pub const SHIM_ABI_VERSION: u32 = 1;
+pub const SHIM_ABI_VERSION: u32 = 2;
 
 /// The most parcels one window may be shared as. A window is one parcel unless something forces
 /// it to be split, so this is headroom rather than a target: every parcel costs one of the 1024
@@ -85,6 +85,7 @@ pub struct ShimHandoff {
     /// handle that is still zero.
     pub ready: u64,
     pub parcel: [ShimParcel; SHIM_MAX_PARCELS],
+    pub framebuffer: ShimParcel,
     // ---- the shim's answer ----
     pub status: u64,
     /// The resource manager's error code where there is one, so a refusal can be looked up rather
@@ -110,6 +111,7 @@ impl Default for ShimHandoff {
             nparcels: 0,
             ready: 0,
             parcel: [ShimParcel::default(); SHIM_MAX_PARCELS],
+            framebuffer: ShimParcel::default(),
             status: 0,
             error: 0,
             exec_probe: 0,

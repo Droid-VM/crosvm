@@ -177,6 +177,15 @@ pub trait VmAArch64: Vm {
     /// Create a Vcpu with the specified Vcpu ID.
     fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuAArch64>>;
 
+    /// Queue optional display memory for the pseudo-unprotected boot shim.
+    fn set_boot_framebuffer(
+        &self,
+        _address: GuestAddress,
+        _mapping: Box<dyn base::MappedRegion>,
+    ) -> Result<()> {
+        Err(Error::new(libc::ENOSYS))
+    }
+
     /// Create DT configuration node for the hypervisor.
     /// `fdt` - Fdt initialized at the root node.
     /// `phandles` - Map of strings to a phandle.

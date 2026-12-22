@@ -1294,6 +1294,7 @@ pub struct VirtioGpu {
     /// synchronous completion the pre-fence code always had.
     pending_flip_fence: Option<base::SafeDescriptor>,
     boot_linear_fb: Option<BootLinearFb>,
+    boot_frame_retired: bool,
 }
 
 // Only the 2D mode is supported. Notes on `VirtioGpu` fields:
@@ -1434,6 +1435,7 @@ impl VirtioGpu {
             deferred_snapshot_load: None,
             pending_flip_fence: None,
             boot_linear_fb: None,
+            boot_frame_retired: false,
             snapshot_scratch_directory,
         })
     }
@@ -1699,6 +1701,42 @@ impl VirtioGpu {
         );
         strace!("set_scanout.exit ok={}", r.is_ok());
         r
+    }
+
+    pub fn boot_surface_available(&self) -> bool {
+        !self.boot_frame_retired
+            && self
+                .scanouts
+                .get(&0)
+                .is_some_and(|scanout| scanout.resource_id.is_none())
+    }
+
+    pub fn present_boot_frame(&mut self, frame: &ScanoutFrame) -> Result<(), GpuDisplayError> {
+        let Some(scanout) = self.scanouts.get_mut(&0) else { return Ok(()) };
+        if scanout.resource_id.is_some() {
+            return Ok(());
+        }
+        if scanout.width != frame.width || scanout.height != frame.height {
+            scanout.release_surface(&self.display);
+            scanout.width = frame.width;
+            scanout.height = frame.height;
+        }
+        // Use the same backend surface as the normal GPU scanout. The guest owns
+        // it as soon as SET_SCANOUT attaches a resource, so the boot producer
+        // cannot overwrite a Windows frame.
+        if scanout.surface_id.is_none() {
+            let mut params = scanout.display_params.clone().unwrap_or_default();
+            params.mode = DisplayMode::Windowed(frame.width, frame.height);
+            scanout.surface_id = Some(self.display.borrow_mut().create_surface(
+                None, scanout.scanout_id, &params, SurfaceType::Scanout,
+            )?);
+        }
+        let id = scanout.surface_id.unwrap();
+        let mut display = self.display.borrow_mut();
+        if !display.next_buffer_in_use(id) {
+            display.present_frame(id, frame);
+        }
+        Ok(())
     }
 
     /// If the resource is the scanout resource, flush it to the display.
@@ -2693,6 +2731,12 @@ impl VirtioGpu {
             );
         }
         resource.scanout_data = scanout_data;
+        if matches!(scanout_type, SurfaceType::Scanout) {
+            if let Some(surface_id) = scanout.surface_id {
+                self.display.borrow_mut().set_scanout_rotation(
+                    surface_id, scanout_data.map_or(0, |data| data.rotation));
+            }
+        }
 
         let buffer_fourcc = scanout_data
             .map(|data| data.drm_format.into())
@@ -2714,6 +2758,7 @@ impl VirtioGpu {
             None => return Ok(OkNoData),
         };
         scanout.resource_id = Some(resource_id);
+        self.boot_frame_retired = true;
 
         Ok(OkNoData)
     }
@@ -2845,6 +2890,7 @@ impl VirtioGpu {
     }
 
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.boot_frame_retired = false;
         self.stop_boot_linear_fb();
         // Snapshot scanout 0's linear backing before releasing UEFI resources so
         // ExitBootServices -> WDDM handoff keeps displaying bootgfx / BasicDisplay.

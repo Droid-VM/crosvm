@@ -557,6 +557,8 @@ trait GpuDisplaySurface {
     }
 
     /// Sets the DRM FourCC describing bytes written through `framebuffer`.
+    fn set_scanout_rotation(&mut self, _rotation: u32) {}
+
     fn set_buffer_fourcc(&mut self, _fourcc: u32) {
         // no-op
     }
@@ -1363,6 +1365,12 @@ impl GpuDisplay {
 
         surface.set_position(x, y);
         Ok(())
+    }
+
+    pub fn set_scanout_rotation(&mut self, surface_id: u32, rotation: u32) {
+        if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+            surface.set_scanout_rotation(rotation);
+        }
     }
 
     /// Sets the DRM FourCC describing CPU fallback framebuffer contents.
