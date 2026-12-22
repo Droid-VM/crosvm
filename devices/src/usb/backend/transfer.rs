@@ -10,6 +10,7 @@ use usb_util::UsbRequestSetup;
 use crate::usb::backend::endpoint::ControlEndpointState;
 use crate::usb::backend::error::Result;
 use crate::usb::backend::fido_backend::transfer::FidoTransfer;
+use crate::usb::backend::hid_backend::transfer::HidTransfer;
 use crate::usb::backend::uvc_backend::transfer::UvcTransfer;
 use crate::usb::backend::virtual_transfer::VirtualTransfer;
 
@@ -36,6 +37,7 @@ pub enum BackendTransferType {
     FidoDevice(FidoTransfer),
     UvcDevice(UvcTransfer),
     VirtualDevice(VirtualTransfer),
+    HidDevice(HidTransfer),
 }
 
 /// The backend transfer trait implemention is the interface of a generic transfer structure that
@@ -66,6 +68,7 @@ impl BackendTransfer for BackendTransferType {
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::status(transfer),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::status(transfer),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::status(transfer),
+            BackendTransferType::HidDevice(transfer) => BackendTransfer::status(transfer),
         }
     }
 
@@ -75,6 +78,7 @@ impl BackendTransfer for BackendTransferType {
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::actual_length(transfer),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::actual_length(transfer),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::actual_length(transfer),
+            BackendTransferType::HidDevice(transfer) => BackendTransfer::actual_length(transfer),
         }
     }
 
@@ -84,6 +88,7 @@ impl BackendTransfer for BackendTransferType {
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::buffer(transfer),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::buffer(transfer),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::buffer(transfer),
+            BackendTransferType::HidDevice(transfer) => BackendTransfer::buffer(transfer),
         }
     }
 
@@ -93,6 +98,7 @@ impl BackendTransfer for BackendTransferType {
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
+            BackendTransferType::HidDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
         }
     }
 
@@ -110,6 +116,7 @@ impl BackendTransfer for BackendTransferType {
             BackendTransferType::VirtualDevice(transfer) => {
                 BackendTransfer::set_callback(transfer, cb)
             }
+            BackendTransferType::HidDevice(transfer) => BackendTransfer::set_callback(transfer, cb),
         }
     }
 }

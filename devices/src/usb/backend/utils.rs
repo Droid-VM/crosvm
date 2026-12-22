@@ -78,6 +78,8 @@ impl EventHandler for UsbUtilEventHandler {
             // The UVC camera has no host descriptor to wait on: its transfers
             // complete on the xhci job queue.
             BackendDeviceType::UvcDevice(_) | BackendDeviceType::HidSensor(_) => Ok(()),
+            // Its sources have handlers of their own.
+            BackendDeviceType::HidDevice(_) => Ok(()),
         }
     }
 }

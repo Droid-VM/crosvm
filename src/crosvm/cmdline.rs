@@ -2670,6 +2670,15 @@ pub struct RunCommand {
     /// add an emulated USB (UVC) camera streaming this host camera id; repeat
     /// once per camera, in the order the guest should see them.
     pub uvc_camera: Vec<String>,
+    #[cfg(feature = "usb")]
+    #[argh(switch)]
+    #[serde(skip)] // TODO(b/255223604)
+    #[merge(strategy = overwrite_option)]
+    /// give the guest one emulated USB keyboard and mouse on the xHCI controller in place of its
+    /// virtio keyboards and mice: every --input keyboard, mouse and absolute-mouse and what the
+    /// VNC servers inject are muxed into it, on one port. For a guest without virtio-input
+    /// drivers; the other --input devices stay virtio
+    pub usb_input: Option<bool>,
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[cfg(all(unix, feature = "media"))]
@@ -3825,6 +3834,13 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.acpi_tables = cmd.acpi_table;
 
         cfg.usb = !cmd.no_usb.unwrap_or_default();
+        #[cfg(feature = "usb")]
+        {
+            cfg.usb_input = cmd.usb_input.unwrap_or_default();
+            if cfg.usb_input && !cfg.usb {
+                return Err("`usb-input` needs the USB controller `no-usb` takes away".to_string());
+            }
+        }
         cfg.rng = !cmd.no_rng.unwrap_or_default();
 
         #[cfg(feature = "balloon")]
@@ -4132,6 +4148,8 @@ impl TryFrom<RunCommand> for super::config::Config {
                  to reach guest memory (pass --swiotlb N to enable USB)"
             );
             cfg.usb = false;
+            // Virtio devices are what is left to type on.
+            cfg.usb_input = false;
         }
 
         cfg.battery_config = cmd.battery;

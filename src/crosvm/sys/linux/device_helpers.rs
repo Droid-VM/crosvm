@@ -81,6 +81,10 @@ use devices::virtio::VhostUserFrontend;
 use devices::virtio::VirtioDevice;
 use devices::virtio::VirtioDeviceType;
 use devices::BusDeviceObj;
+#[cfg(feature = "usb")]
+use devices::HidSource;
+#[cfg(feature = "usb")]
+use devices::HidSourceKind;
 use devices::IommuDevType;
 use devices::PciAddress;
 use devices::PciDevice;
@@ -115,9 +119,13 @@ use vm_memory::GuestMemory;
 use crate::crosvm::config::MediaDeviceConfig;
 #[cfg(feature = "media")]
 use crate::crosvm::config::MediaDeviceKind;
+#[cfg(feature = "usb")]
+use crate::crosvm::config::InputDeviceOption;
 use crate::crosvm::config::PmemOption;
 use crate::crosvm::config::VhostUserFrontendOption;
 use crate::crosvm::config::VhostUserFsOption;
+#[cfg(feature = "usb")]
+use crate::crosvm::config::NORMALIZED_ABS_MAX;
 use crate::crosvm::sys::config::PmemExt2Option;
 
 /// All the tube types collected and passed to `run_control`.
@@ -984,6 +992,37 @@ pub fn create_keyboard_device<T: IntoUnixStream>(
         dev: Box::new(dev),
         jail: simple_jail(jail_config, "input_device")?,
     })
+}
+
+/// The part of `input` in the VM's USB keyboard and mouse (`--usb-input`), or None for one that
+/// stays a virtio device: a touchscreen, a pen or a sensor is neither a keyboard nor a mouse.
+#[cfg(feature = "usb")]
+pub fn create_usb_input_source(input: &InputDeviceOption) -> Result<Option<HidSource>> {
+    let (kind, path) = match input {
+        InputDeviceOption::Keyboard { path, .. } => (HidSourceKind::Keyboard, path),
+        InputDeviceOption::Mouse { path } => (HidSourceKind::RelativeMouse, path),
+        InputDeviceOption::AbsoluteMouse {
+            path,
+            width,
+            height,
+            ..
+        } => {
+            let kind = HidSourceKind::AbsoluteMouse {
+                width: width.unwrap_or(NORMALIZED_ABS_MAX),
+                height: height.unwrap_or(NORMALIZED_ABS_MAX),
+            };
+            (kind, path)
+        }
+        _ => return Ok(None),
+    };
+    let socket = path
+        .into_unix_stream()
+        .context("failed configuring usb input")?;
+    // Read on the xHCI's event loop, which has other devices to serve.
+    socket
+        .set_nonblocking(true)
+        .context("failed configuring usb input")?;
+    Ok(Some(HidSource::new(kind, socket)))
 }
 
 pub fn create_switches_device<T: IntoUnixStream>(
