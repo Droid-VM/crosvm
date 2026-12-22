@@ -15,6 +15,7 @@ use base::AsRawDescriptor;
 use base::EventType;
 use base::RawDescriptor;
 use base::Tube;
+use disk::DiskFile;
 use sync::Mutex;
 use vm_control::UsbControlAttachedDevice;
 use vm_control::UsbControlCommand;
@@ -27,9 +28,11 @@ use crate::usb::backend::device::DeviceState;
 use crate::usb::backend::error::Error;
 use crate::usb::backend::error::Result;
 use crate::usb::backend::fido_backend::fido_provider::attach_security_key;
-use crate::usb::backend::hid_backend::HidSource;
 use crate::usb::backend::hid_backend::hid_device::HidInputDevice;
+use crate::usb::backend::hid_backend::HidSource;
 use crate::usb::backend::host_backend::host_backend_device_provider::attach_host_backend_device;
+use crate::usb::backend::storage_backend::storage_device::StorageDevice;
+use crate::usb::backend::storage_backend::MAX_DRIVES;
 use crate::usb::backend::utils::UsbUtilEventHandler;
 use crate::usb::backend::uvc_backend;
 use crate::usb::xhci::usb_hub::UsbHub;
@@ -50,6 +53,8 @@ pub enum DeviceProvider {
         control_tube: Mutex<Tube>,
         // What the emulated keyboard and mouse is fed from; there is none without.
         input_sources: Mutex<Vec<HidSource>>,
+        // The images in the emulated optical drives; there is no drive without.
+        discs: Mutex<Vec<Box<dyn DiskFile>>>,
     },
     // The provider is started on an event loop.
     Started { inner: Arc<ProviderInner> },
@@ -70,6 +75,7 @@ impl DeviceProvider {
         let provider = DeviceProvider::Created {
             control_tube: Mutex::new(child_tube),
             input_sources: Mutex::new(Vec::new()),
+            discs: Mutex::new(Vec::new()),
         };
         Ok((control_tube, provider))
     }
@@ -87,6 +93,21 @@ impl DeviceProvider {
         }
     }
 
+    /// Gives the controller an emulated USB storage device from the start, with an optical drive
+    /// for each of `images`: one device, on one port. Only before the provider starts.
+    pub fn set_discs(&mut self, images: Vec<Box<dyn DiskFile>>) -> Result<()> {
+        if images.len() > MAX_DRIVES {
+            return Err(Error::TooManyDiscs(images.len()));
+        }
+        match self {
+            DeviceProvider::Created { discs, .. } => {
+                *discs.lock() = images;
+                Ok(())
+            }
+            _ => Err(Error::BadBackendProviderState),
+        }
+    }
+
     fn start_helper(
         &mut self,
         fail_handle: Arc<dyn FailHandle>,
@@ -97,6 +118,7 @@ impl DeviceProvider {
             DeviceProvider::Created {
                 control_tube,
                 input_sources,
+                discs,
             } => {
                 let job_queue =
                     AsyncJobQueue::init(&event_loop).map_err(Error::StartAsyncJobQueue)?;
@@ -115,6 +137,14 @@ impl DeviceProvider {
                         Arc::downgrade(&handler),
                     )
                     .map_err(Error::AddToEventLoop)?;
+                let input_sources = input_sources.into_inner();
+                if !input_sources.is_empty() {
+                    inner.attach_input_device(input_sources)?;
+                }
+                let discs = discs.into_inner();
+                if !discs.is_empty() {
+                    inner.attach_storage_device(discs)?;
+                }
                 // The virtual camera is part of the board rather than a user
                 // attachable device: attach it before the guest boots.
                 if let Err(e) = inner.attach_virtual_camera() {
@@ -123,9 +153,6 @@ impl DeviceProvider {
                 #[cfg(target_os = "android")]
                 if std::env::var_os("DROIDVM_HID_SENSOR").as_deref() == Some(std::ffi::OsStr::new("1")) {
                     inner.attach_accelerometer();
-                let input_sources = input_sources.into_inner();
-                if !input_sources.is_empty() {
-                    inner.attach_input_device(input_sources)?;
                 }
                 *self = DeviceProvider::Started { inner };
                 Ok(())
@@ -157,6 +184,7 @@ impl XhciBackendDeviceProvider for DeviceProvider {
             DeviceProvider::Created {
                 control_tube,
                 input_sources,
+                discs,
             } => {
                 let mut rds = vec![control_tube.lock().as_raw_descriptor()];
                 rds.extend(
@@ -165,6 +193,7 @@ impl XhciBackendDeviceProvider for DeviceProvider {
                         .iter()
                         .map(|source| source.channel.as_raw_descriptor()),
                 );
+                rds.extend(discs.lock().iter().flat_map(|d| d.as_raw_descriptors()));
                 rds
             }
             _ => {
@@ -378,7 +407,20 @@ impl ProviderInner {
             DeviceState::new(self.fail_handle.clone(), self.job_queue.clone()),
             &self.event_loop,
         )?;
-        let device = Arc::new(Mutex::new(BackendDeviceType::HidDevice(device)));
+        self.attach_emulated_device(BackendDeviceType::HidDevice(device));
+        Ok(())
+    }
+
+    /// Plugs in the emulated optical drives, part of the VM as well.
+    fn attach_storage_device(&self, discs: Vec<Box<dyn DiskFile>>) -> Result<()> {
+        let state = DeviceState::new(self.fail_handle.clone(), self.job_queue.clone());
+        let device = StorageDevice::new(discs, state).map_err(Error::CreateStorageDevice)?;
+        self.attach_emulated_device(BackendDeviceType::StorageDevice(device));
+        Ok(())
+    }
+
+    fn attach_emulated_device(&self, device: BackendDeviceType) {
+        let device = Arc::new(Mutex::new(device));
         let device_ctx = DeviceContext {
             event_handler: Arc::new(UsbUtilEventHandler {
                 device: device.clone(),
@@ -389,9 +431,8 @@ impl ProviderInner {
             Ok(port) => {
                 self.devices.lock().insert(port, device_ctx);
             }
-            Err(e) => error!("failed to connect the input device to the hub: {}", e),
+            Err(e) => error!("failed to connect an emulated device to the hub: {}", e),
         }
-        Ok(())
     }
 
     fn handle_list_devices(&self, ports: [u8; USB_CONTROL_MAX_PORTS]) -> UsbControlResult {

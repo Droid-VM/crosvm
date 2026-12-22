@@ -1841,6 +1841,17 @@ fn create_devices(
         usb_provider
             .set_input_sources(usb_input_sources)
             .context("failed to set up the USB keyboard and mouse")?;
+        let discs = cfg
+            .usb_cdroms
+            .iter()
+            .map(|disc| {
+                disc.open()
+                    .with_context(|| format!("failed to open the disc {}", disc.path.display()))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        usb_provider
+            .set_discs(discs)
+            .context("failed to set up the USB optical drives")?;
         let usb_controller = Box::new(XhciController::new(
             vm.get_memory().clone(),
             Box::new(usb_provider),

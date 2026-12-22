@@ -22,7 +22,6 @@ use linux_input_sys::InputEventDecoder;
 use sync::Mutex;
 use usb_util::parse_usbfs_descriptors;
 use usb_util::ConfigDescriptorTree;
-use usb_util::ControlRequestDataPhaseTransferDirection;
 use usb_util::ControlRequestRecipient;
 use usb_util::ControlRequestType;
 use usb_util::DescriptorType;
@@ -35,21 +34,20 @@ use usb_util::StandardControlRequest;
 use usb_util::TransferBuffer;
 use usb_util::TransferStatus;
 use usb_util::UsbRequestSetup;
-use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
 use super::descriptors;
 use super::descriptors::KEYBOARD_INTERFACE;
 use super::descriptors::NUM_INTERFACES;
 use super::hid_input::HidInput;
-use super::transfer::HidTransfer;
-use super::transfer::HidTransferHandle;
-use super::transfer::PendingTransfer;
 use super::HidChannel;
 use super::HidSource;
 use super::HidSourceKind;
 use crate::usb::backend::device::BackendDevice;
 use crate::usb::backend::device::DeviceState;
+use crate::usb::backend::emulated_transfer::EmulatedTransfer;
+use crate::usb::backend::emulated_transfer::EmulatedTransferHandle;
+use crate::usb::backend::emulated_transfer::PendingTransfer;
 use crate::usb::backend::endpoint::ControlEndpointState;
 use crate::usb::backend::endpoint::UsbEndpoint;
 use crate::usb::backend::error::Error;
@@ -129,7 +127,7 @@ impl Inner {
     }
 
     /// Pairs waiting transfers with reports, for the caller to complete without this lock.
-    fn take_answered(&mut self) -> Vec<HidTransfer> {
+    fn take_answered(&mut self) -> Vec<EmulatedTransfer> {
         let mut answered = Vec::new();
         for (interface, pending) in self.pending.iter_mut().enumerate() {
             while self.input.has_report(interface) {
@@ -337,32 +335,6 @@ impl HidInputDevice {
             _handlers: handlers,
         })
     }
-
-    /// Runs a control transfer and hands it back.
-    fn run_control(inner: &Mutex<Inner>, mut transfer: HidTransfer) {
-        let TransferBuffer::Vector(buffer) = &mut transfer.buffer else {
-            return transfer.complete(TransferStatus::Error);
-        };
-        let Ok((setup, data)) = UsbRequestSetup::read_from_prefix(buffer) else {
-            return transfer.complete(TransferStatus::Error);
-        };
-        let answer = inner.lock().handle_control(&setup, data);
-        let status = match answer {
-            Some(mut answer) => {
-                if setup.get_direction() == ControlRequestDataPhaseTransferDirection::DeviceToHost {
-                    answer.truncate({ setup.length }.into());
-                    transfer.actual_length = answer.len();
-                    buffer.truncate(mem::size_of::<UsbRequestSetup>());
-                    buffer.append(&mut answer);
-                } else {
-                    transfer.actual_length = { setup.length }.into();
-                }
-                TransferStatus::Completed
-            }
-            None => TransferStatus::Stalled,
-        };
-        transfer.complete(status);
-    }
 }
 
 impl Drop for HidInputDevice {
@@ -392,12 +364,12 @@ impl BackendDevice for HidInputDevice {
         &mut self,
         transfer: BackendTransferType,
     ) -> Result<BackendTransferHandle> {
-        let BackendTransferType::HidDevice(transfer) = transfer else {
+        let BackendTransferType::Emulated(transfer) = transfer else {
             return Err(Error::MalformedBackendTransfer);
         };
         let endpoint = transfer.endpoint;
         let transfer: PendingTransfer = Arc::new(Mutex::new(Some(transfer)));
-        let handle = HidTransferHandle {
+        let handle = EmulatedTransferHandle {
             transfer: Arc::downgrade(&transfer),
             job_queue: self.job_queue.clone(),
         };
@@ -408,7 +380,9 @@ impl BackendDevice for HidInputDevice {
                 .queue_job(move || {
                     let transfer = transfer.lock().take();
                     if let Some(transfer) = transfer {
-                        Self::run_control(&inner, transfer);
+                        transfer.complete_control(|setup, data| {
+                            inner.lock().handle_control(setup, data)
+                        });
                     }
                 })
                 .map_err(Error::QueueAsyncJob)?;
@@ -457,7 +431,7 @@ impl BackendDevice for HidInputDevice {
         ep_addr: u8,
         transfer_buffer: TransferBuffer,
     ) -> Result<BackendTransferType> {
-        Ok(BackendTransferType::HidDevice(HidTransfer::new(
+        Ok(BackendTransferType::Emulated(EmulatedTransfer::new(
             ep_addr,
             transfer_buffer,
         )))
@@ -651,7 +625,7 @@ mod tests {
         ) -> (BackendTransferHandle, Receiver<Answer>) {
             let (send, receive) = channel();
             let send = Mutex::new(send);
-            let mut transfer = BackendTransferType::HidDevice(HidTransfer::new(
+            let mut transfer = BackendTransferType::Emulated(EmulatedTransfer::new(
                 endpoint,
                 TransferBuffer::Vector(buffer),
             ));

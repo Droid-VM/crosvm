@@ -47,4 +47,7 @@ newfstatat: 1
 getrandom: 1
 getdents: 1
 getdents64: 1
+# The images in the USB optical drives.
+pread64: 1
+preadv: 1
 prctl: arg0 == PR_SET_NAME
