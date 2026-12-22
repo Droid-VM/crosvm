@@ -177,6 +177,10 @@ cfg_if::cfg_if! {
         #[cfg(feature = "usb")]
         pub use self::usb::backend::device_provider::DeviceProvider;
         #[cfg(feature = "usb")]
+        pub use self::usb::backend::hid_backend::HidSource;
+        #[cfg(feature = "usb")]
+        pub use self::usb::backend::hid_backend::HidSourceKind;
+        #[cfg(feature = "usb")]
         pub use self::usb::xhci::xhci_controller::XhciController;
         pub use self::vfio::VfioContainer;
         pub use self::vfio::VfioDevice;

@@ -1540,6 +1540,9 @@ pub struct Config {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub unmap_guest_memory_on_fork: bool,
     pub usb: bool,
+    /// The VM's keyboards and mice are one emulated USB keyboard and mouse, not virtio input
+    /// devices (`--usb-input`).
+    pub usb_input: bool,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[cfg(feature = "media")]
     pub v4l2_proxy: Vec<PathBuf>,
@@ -1808,6 +1811,7 @@ impl Default for Config {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             unmap_guest_memory_on_fork: false,
             usb: true,
+            usb_input: false,
             vcpu_affinity: None,
             vcpu_cgroup_path: None,
             vcpu_count: None,
