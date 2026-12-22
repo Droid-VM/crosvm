@@ -359,20 +359,80 @@ fn map_cma_region(
 /// host (the DT compatible is identical across generations), but the host kernel
 /// tracks the SoC line. Pre-6.6 hosts (sm8650 era) carry the older RM.
 pub(crate) fn host_kernel_pre_6_6() -> bool {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .and_then(|r| {
-            let mut it = r.trim().split('.');
-            let major: u32 = it.next()?.parse().ok()?;
-            let minor: u32 = it
-                .next()?
-                .split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse()
-                .ok()?;
-            Some((major, minor) < (6, 6))
-        })
-        .unwrap_or(false)
+    host_kernel_version().is_some_and(|v| v < (6, 6))
+}
+
+fn host_kernel_version() -> Option<(u32, u32)> {
+    parse_kernel_version(&std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?)
+}
+
+fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
+    let mut it = release.trim().split('.');
+    let major: u32 = it.next()?.parse().ok()?;
+    let minor: u32 = it
+        .next()?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor))
+}
+
+/// Whether the regions that have a `/reserved-memory` node must be handed to the kernel only after
+/// GH_VM_START.
+///
+/// In an unprotected VM the 6.18 host driver registers EVERY region it knows of at start time as a
+/// demand-paged range. The RM then walks `/reserved-memory`, finds no memparcel for our node, and
+/// registers the same range a second time, as VMMIO. The two overlap and GH_VM_START fails with
+/// NORESOURCE; on SM8950 (RM cc96a0634) the cleanup after that failure trips an assert in the RM's
+/// memparcel.c, which resets the whole phone.
+///
+/// A protected VM never gets there because the driver registers only LEND'd regions for it: the RM
+/// makes the range VMMIO, and the first guest access faults the page in from the binding. Adding
+/// the binding after the start gives an unprotected VM the same arrangement.
+///
+/// Protected VMs and older host kernels keep handing everything over before the start: 6.1 has no
+/// demand paging and needs the memparcel to exist by then, 6.6 registers only LEND'd regions, and
+/// 6.12 has not been measured. GUNYAH_SHARE_AFTER_START=0/1 forces either way for unprotected VMs.
+fn shares_after_start(protection_type: ProtectionType) -> bool {
+    share_after_start_policy(
+        protection_type,
+        host_kernel_version(),
+        std::env::var("GUNYAH_SHARE_AFTER_START").ok().as_deref(),
+    )
+}
+
+fn share_after_start_policy(
+    protection_type: ProtectionType,
+    kernel: Option<(u32, u32)>,
+    force: Option<&str>,
+) -> bool {
+    if protection_type.isolates_memory() {
+        return false;
+    }
+    match force {
+        Some("0") => false,
+        Some("1") => true,
+        _ => kernel.is_some_and(|v| v >= (6, 18)),
+    }
+}
+
+/// Whether crosvm describes regions of this purpose to the guest with a `/reserved-memory` node.
+fn has_reserved_memory_node(purpose: MemoryRegionPurpose) -> bool {
+    match purpose {
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        MemoryRegionPurpose::Drm2KgslPool
+        | MemoryRegionPurpose::DynamicTestPool
+        | MemoryRegionPurpose::GpuPool
+        | MemoryRegionPurpose::GpuPoolGuest
+        | MemoryRegionPurpose::MediaPool
+        | MemoryRegionPurpose::MediaPoolGuest
+        | MemoryRegionPurpose::PciBootFramebuffer
+        | MemoryRegionPurpose::SharedFramebuffer
+        | MemoryRegionPurpose::StaticSwiotlbRegion
+        | MemoryRegionPurpose::VenusPool => true,
+        _ => false,
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -853,7 +913,9 @@ impl GunyahVm {
                 } else {
                     None
                 };
-                if share_len != 0 {
+                let after_start = shares_after_start(cfg.protection_type)
+                    && has_reserved_memory_node(region.options.purpose);
+                if share_len != 0 && !after_start {
                     // SAFETY: guest regions are guaranteed not to overlap.
                     unsafe {
                         set_user_memory_region(
@@ -1092,12 +1154,52 @@ impl GunyahVm {
         let ret = unsafe { ioctl(self, GH_VM_START) };
         if ret == 0 {
             self.share_probe();
+            self.share_reserved_regions()?;
             self.share_guest_ram_window()?;
             Ok(())
         } else {
             base::error!("GH-DIAG: GH_VM_START failed");
             errno_result()
         }
+    }
+
+    /// Hand over the regions `GunyahVm::new` held back, see `shares_after_start`.
+    fn share_reserved_regions(&self) -> Result<()> {
+        if !shares_after_start(self.hv_cfg.protection_type) {
+            return Ok(());
+        }
+        for region in self.guest_mem.regions() {
+            if region.options.file_backed.is_some()
+                || !has_reserved_memory_node(region.options.purpose)
+            {
+                continue;
+            }
+            let share_len = region.options.boot_share_len(region.size.try_into().unwrap());
+            if share_len == 0 {
+                continue;
+            }
+            base::info!(
+                "GH: sharing {:?} gpa={:#x} size={:#x} after GH_VM_START",
+                region.options.purpose,
+                region.guest_addr.offset(),
+                share_len,
+            );
+            // SAFETY: guest regions are guaranteed not to overlap, and `guest_mem` keeps the host
+            // mapping alive for as long as this VM.
+            unsafe {
+                set_user_memory_region(
+                    &self.vm,
+                    region.index as MemSlot,
+                    false,
+                    // Data only.
+                    false,
+                    region.guest_addr.offset(),
+                    share_len,
+                    region.host_addr as *mut u8,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Hand the guest's RAM over, now that there is a VM to hand it to.
@@ -2241,5 +2343,51 @@ impl Vcpu for GunyahVcpu {
 
     unsafe fn enable_raw_capability(&self, _cap: u32, _args: &[u64; 4]) -> Result<()> {
         unimplemented!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_version_parsing() {
+        assert_eq!(
+            parse_kernel_version("6.18.21-android17-5-maybe-dirty-4k\n"),
+            Some((6, 18))
+        );
+        assert_eq!(parse_kernel_version("6.1.118-android14-11"), Some((6, 1)));
+        assert_eq!(parse_kernel_version("7.0-rc1"), Some((7, 0)));
+        assert_eq!(parse_kernel_version("garbage"), None);
+    }
+
+    #[test]
+    fn share_after_start_leaves_older_hosts_alone() {
+        let unprotected = ProtectionType::Unprotected;
+        for kernel in [None, Some((6, 1)), Some((6, 6)), Some((6, 12))] {
+            assert!(!share_after_start_policy(unprotected, kernel, None));
+        }
+        assert!(share_after_start_policy(unprotected, Some((6, 18)), None));
+    }
+
+    #[test]
+    fn share_after_start_never_applies_to_protected_vms() {
+        for protection_type in [
+            ProtectionType::Protected,
+            ProtectionType::ProtectedWithCustomFirmware,
+            ProtectionType::ProtectedWithoutFirmware,
+            ProtectionType::ProtectedPseudoUnprotected,
+        ] {
+            for force in [None, Some("1")] {
+                assert!(!share_after_start_policy(protection_type, Some((6, 18)), force));
+            }
+        }
+    }
+
+    #[test]
+    fn share_after_start_can_be_forced() {
+        let unprotected = ProtectionType::Unprotected;
+        assert!(!share_after_start_policy(unprotected, Some((6, 18)), Some("0")));
+        assert!(share_after_start_policy(unprotected, Some((6, 12)), Some("1")));
     }
 }
