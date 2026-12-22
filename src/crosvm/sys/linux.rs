@@ -4648,7 +4648,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     // The guest maps it with ioremap_wc(), so it is write-combining: visibility of guest writes to
     // a GPU reader is a real question here, not a formality.
     #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
-    let _simplefb_display_thread = (|| -> Option<std::thread::JoinHandle<()>> {
+    let simplefb_display_thread = (|| -> Option<simplefb_display::SimplefbDisplayThread> {
         let sfb_cfg = cfg.simplefb.as_ref()?;
         // With `gpu-boot-display` the firmware framebuffer is presented through the GPU's own
         // scanout (the boot framebuffer in devices/src/virtio/gpu), which retires the picture for
@@ -5456,6 +5456,11 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         if let Err(e) = handle.join() {
             error!("failed to join vcpu thread: {:?}", e);
         }
+    }
+
+    #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
+    if let Some(thread) = simplefb_display_thread {
+        thread.stop();
     }
 
     // After joining all vcpu threads, unregister the process-wide signal handler.
