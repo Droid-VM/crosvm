@@ -418,7 +418,7 @@ impl SensorState {
             ReportKind::Orientation => {
                 // Windows expects NotRotated/Rotated90/Rotated180/Rotated270 here;
                 // face-up/down carry no rotation, so they map to NotRotated.
-                report[3] = usize::from(self.orientation.unwrap_or_default()).min(3) as u8;
+                report[3] = self.orientation.filter(|&value| value <= 3).unwrap_or_default();
                 report[4..ORIENTATION_INPUT_LENGTH]
                     .copy_from_slice(&self.sample_timestamp.to_le_bytes());
                 (report, ORIENTATION_INPUT_LENGTH)
@@ -494,7 +494,7 @@ impl SensorState {
             ReportKind::Acceleration => settings.axis_sensitivity,
             ReportKind::Orientation => [1; 3],
         };
-        let changed = settings.last_sample.is_none_or(|previous| {
+        let changed = settings.last_sample.map_or(true, |previous| {
             sample
                 .into_iter()
                 .zip(previous)

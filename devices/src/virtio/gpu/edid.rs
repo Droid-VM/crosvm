@@ -41,7 +41,7 @@ const MILLIMETERS_PER_INCH: f32 = 25.4;
 /// pixel clock).
 ///
 /// The preferred mode uses a detailed timing descriptor. The base block also includes the
-/// standard modes and the monitor name, range limits and serial number descriptors.
+/// standard modes and the monitor name, range limits and a rotated timing.
 #[repr(C)]
 pub struct EdidBytes {
     bytes: [u8; EDID_DATA_LENGTH],
@@ -69,10 +69,8 @@ impl EdidBytes {
         // controls stay disabled, so the guest never tells the host its desktop is sideways.
         let mut portrait = *info;
         portrait.resolution = Resolution::new(info.height(), info.width());
-        core::mem::swap(&mut portrait.horizontal_blanking, &mut portrait.vertical_blanking);
-        core::mem::swap(&mut portrait.horizontal_front, &mut portrait.vertical_front);
-        core::mem::swap(&mut portrait.horizontal_sync, &mut portrait.vertical_sync);
         core::mem::swap(&mut portrait.width_millimeters, &mut portrait.height_millimeters);
+        portrait.fit_pixel_clock();
         populate_detailed_timing(&mut edid[108..126], &portrait);
 
         calculate_checksum(&mut edid);
@@ -278,15 +276,6 @@ fn populate_range_limits(block: &mut [u8], info: &DisplayInfo) {
     block[8] = (max_horizontal - if max_horizontal > 255 { 255 } else { 0 }) as u8;
 }
 
-fn populate_serial_number(block: &mut [u8]) {
-    block.fill(b' ');
-    block[..5].copy_from_slice(&[0, 0, 0, 0xff, 0]);
-    // Match the numeric serial already exposed in the base block.
-    let serial = format!("DROIDVM-{DISPLAY_SERIAL_NUMBER:04}");
-    block[5..5 + serial.len()].copy_from_slice(serial.as_bytes());
-    block[5 + serial.len()] = b'\n';
-}
-
 fn populate_detailed_timing(edid_block: &mut [u8], info: &DisplayInfo) {
     assert_eq!(edid_block.len(), 18);
 
@@ -359,9 +348,9 @@ fn populate_detailed_timing(edid_block: &mut [u8], info: &DisplayInfo) {
     let horizontal_sync_msb: u8 = ((info.horizontal_sync >> 8) & 0x03) as u8; // most sig 2 bits
 
     let vertical_front_lsb: u8 = (info.vertical_front & 0x0F) as u8; // least sig 4 bits
-    let vertical_front_msb: u8 = ((info.vertical_front >> 8) & 0x0F) as u8; // most sig 2 bits
-    let vertical_sync_lsb: u8 = (info.vertical_sync & 0xFF) as u8; // least sig 4 bits
-    let vertical_sync_msb: u8 = ((info.vertical_sync >> 8) & 0x0F) as u8; // most sig 2 bits
+    let vertical_front_msb: u8 = ((info.vertical_front >> 4) & 0x03) as u8; // most sig 2 bits
+    let vertical_sync_lsb: u8 = (info.vertical_sync & 0x0F) as u8; // least sig 4 bits
+    let vertical_sync_msb: u8 = ((info.vertical_sync >> 4) & 0x03) as u8; // most sig 2 bits
 
     // Horizontal front porch in pixels.
     edid_block[8] = horizontal_front_lsb;
@@ -489,4 +478,18 @@ fn calculate_checksum(edid: &mut [u8]) {
     }
 
     edid[127] = checksum;
+}
+
+#[test]
+fn portrait_timing_has_valid_sync() {
+    let mut info = DisplayInfo::new(&GpuDisplayParameters::default());
+    info.resolution = Resolution::new(1280, 720);
+    let Ok(OkEdid(block)) = EdidBytes::new(&info) else {
+        panic!("missing EDID");
+    };
+    let timing = &block.as_bytes()[108..126];
+    assert_eq!(u16::from(timing[2]) | (u16::from(timing[4] & 0xf0) << 4), 720);
+    assert_eq!(u16::from(timing[5]) | (u16::from(timing[7] & 0xf0) << 4), 1280);
+    assert_ne!((timing[10] & 15) | ((timing[11] & 3) << 4), 0);
+    assert_eq!(block.as_bytes().iter().copied().fold(0u8, u8::wrapping_add), 0);
 }

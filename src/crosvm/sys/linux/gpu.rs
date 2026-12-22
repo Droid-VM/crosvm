@@ -370,7 +370,9 @@ pub fn create_gpu_device(
         let region = guest_memory.regions()
             .find(|region| region.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer)
             .context("missing GPU boot framebuffer")?;
-        if gunyah && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping) {
+        if gunyah && cfg.protection_type.shares_guest_ram()
+            && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping)
+        {
             dev.reserve_boot_framebuffer_bar_tail(region.size);
         }
         if gpu_has_exporter {

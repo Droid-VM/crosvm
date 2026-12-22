@@ -1368,6 +1368,10 @@ impl GpuDisplay {
     }
 
     pub fn set_scanout_rotation(&mut self, surface_id: u32, rotation: u32) {
+        self.mirror_each_surface(surface_id, |d, s| {
+            d.set_scanout_rotation(s, rotation);
+            Ok(())
+        });
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
             surface.set_scanout_rotation(rotation);
         }

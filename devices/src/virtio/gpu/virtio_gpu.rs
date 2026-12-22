@@ -2890,7 +2890,13 @@ impl VirtioGpu {
     }
 
     pub fn reset(&mut self) -> anyhow::Result<()> {
-        self.boot_frame_retired = false;
+        // Only a new VM may replay a retired firmware frame. A driver reset can
+        // leave a live linear framebuffer that must take precedence.
+        for scanout in self.scanouts.values() {
+            if let Some(id) = scanout.surface_id {
+                self.display.borrow_mut().set_scanout_rotation(id, 0);
+            }
+        }
         self.stop_boot_linear_fb();
         // Snapshot scanout 0's linear backing before releasing UEFI resources so
         // ExitBootServices -> WDDM handoff keeps displaying bootgfx / BasicDisplay.
@@ -2906,6 +2912,7 @@ impl VirtioGpu {
                                 "gpu reset: preserving boot linear fb {}x{} ({} iovecs) for post-ExitBootServices polling",
                                 w, h, iovecs.len()
                             );
+                            self.boot_frame_retired = true;
                             self.boot_linear_fb = Some(BootLinearFb {
                                 width: w,
                                 height: h,

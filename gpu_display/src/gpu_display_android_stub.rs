@@ -186,3 +186,6 @@ extern "C" fn android_display_flip_to(
     }
     false
 }
+
+#[no_mangle]
+extern "C" fn set_android_scanout_rotation(_ctx: *mut AndroidDisplayContext, _rotation: u32) {}

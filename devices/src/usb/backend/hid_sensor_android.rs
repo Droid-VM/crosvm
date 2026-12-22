@@ -112,7 +112,7 @@ fn sample_loop(
     // SAFETY: all pointers are NDK objects, checked before use. This thread owns the queue.
     unsafe {
         let looper = looper_prepare(1); // ALOOPER_PREPARE_ALLOW_NON_CALLBACKS
-        let manager = manager_for_package(c"crosvm".as_ptr());
+        let manager = manager_for_package(ptr::null());
         if looper.is_null() || manager.is_null() {
             return Err(unavailable());
         }
@@ -145,7 +145,7 @@ fn sample_loop(
                 let Some(state) = state.upgrade() else {
                     break;
                 };
-                let batch = &events[..count as usize];
+                let batch = &events[..(count as usize).min(events.len())];
                 let mut guard = state.lock();
                 for event in batch.iter().filter(|event| event.kind == SENSOR_DEVICE_ORIENTATION) {
                     let direction = match event.values[0] {
@@ -167,7 +167,7 @@ fn sample_loop(
                         // Android reports reaction to gravity; HID uses gravity in the guest's
                         // landscape panel frame (the phone's natural portrait frame turned 90°).
                         guard.set_reading(
-                            [-y, x, -z].map(|axis| (axis * (1000.0 / 9.80665)).round() as i16),
+                            [-y, x, -z].map(|axis| ((axis * (1000.0 / 9.80665)).round() as i16).max(-i16::MAX)),
                         );
                     }
                 }
