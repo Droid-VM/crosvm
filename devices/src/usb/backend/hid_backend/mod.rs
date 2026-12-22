@@ -11,7 +11,6 @@ mod descriptors;
 pub mod hid_device;
 mod hid_input;
 mod keymap;
-pub mod transfer;
 
 use std::io::Read;
 use std::io::Write;

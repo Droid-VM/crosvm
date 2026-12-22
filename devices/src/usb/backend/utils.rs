@@ -75,8 +75,8 @@ impl EventHandler for UsbUtilEventHandler {
             BackendDeviceType::FidoDevice(fido_device) => fido_device
                 .read_hidraw_file()
                 .context("FidoDeviceEventHandler failed to read hidraw device"),
-            // Its sources have handlers of their own.
-            BackendDeviceType::HidDevice(_) => Ok(()),
+            // Emulated: nothing of theirs is on the event loop under this handler.
+            BackendDeviceType::HidDevice(_) | BackendDeviceType::StorageDevice(_) => Ok(()),
         }
     }
 }
