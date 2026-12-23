@@ -1168,13 +1168,17 @@ impl arch::LinuxArch for AArch64 {
                     .align(2 << 20),
             ));
         } else if components.pci_boot_framebuffer
+            && matches!(components.vm_image, VmImage::Bios(_))
             && hypervisor.check_capability(HypervisorCap::StaticSwiotlbAllocationRequired)
         {
             // Gunyah with a GPU and without simplefb: reserve a 64 MiB SHARE'd linear boot
             // framebuffer aligned to 64 MiB for virtio-gpu PCI BAR4 (covers up to 4K 3840x2400x4
             // = 36.9 MiB). Exposing GOP FrameBufferBase inside virtio-gpu's BAR4 lets Windows
             // dxgkrnl hand POST display ownership directly to the WDDM driver and tear down
-            // BasicDisplay. Headless VMs (pci_boot_framebuffer == false) skip this allocation.
+            // BasicDisplay. Only UEFI firmware (VmImage::Bios) uses this handoff; direct Linux
+            // kernel boots (VmImage::Kernel) skip it so pci-host-generic does not collide with
+            // the no-map reserved-memory region. Headless VMs (pci_boot_framebuffer == false)
+            // also skip this allocation.
             const PCI_BOOT_FB_SIZE: u64 = 64 * 1024 * 1024;
             // Must sit at >= 4 GiB so EDK2's FdtPciHostBridgeLib exposes it as PMemAbove4G
             // (PciRootBridgeIo rejects PMemAbove4G.Base < SIZE_4GB and FdtPciHostBridgeLib
@@ -3035,5 +3039,131 @@ mod tests {
 
         // X2: image size
         assert_eq!(vcpu_init.regs.get(&VcpuRegAArch64::X(2)), Some(&0x1000));
+    }
+
+    struct StubGunyahHypervisor;
+
+    impl Hypervisor for StubGunyahHypervisor {
+        fn try_clone(&self) -> base::Result<Self> {
+            Ok(StubGunyahHypervisor)
+        }
+
+        fn check_capability(&self, cap: HypervisorCap) -> bool {
+            matches!(cap, HypervisorCap::StaticSwiotlbAllocationRequired)
+        }
+    }
+
+    fn test_vm_components(vm_image: VmImage, memory_size: u64) -> VmComponents {
+        VmComponents {
+            #[cfg(all(target_arch = "x86_64", unix))]
+            ac_adapter: false,
+            acpi_sdts: Vec::new(),
+            android_fstab: None,
+            boot_cpu: 0,
+            bootorder_fw_cfg_blob: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            break_linux_pci_config_io: false,
+            cpu_capacity: BTreeMap::new(),
+            cpu_clusters: Vec::new(),
+            #[cfg(all(
+                any(target_arch = "arm", target_arch = "aarch64"),
+                any(target_os = "android", target_os = "linux")
+            ))]
+            cpu_frequencies: BTreeMap::new(),
+            delay_rt: false,
+            dynamic_power_coefficient: BTreeMap::new(),
+            extra_kernel_params: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            force_s2idle: false,
+            fw_cfg_enable: false,
+            fw_cfg_parameters: Vec::new(),
+            host_cpu_topology: false,
+            hugepages: false,
+            hv_cfg: hypervisor::Config::default(),
+            initrd_image: None,
+            itmt: false,
+            mbi_spis: 0,
+            memory_size,
+            no_i8042: false,
+            no_rtc: false,
+            no_smt: false,
+            #[cfg(all(
+                any(target_arch = "arm", target_arch = "aarch64"),
+                any(target_os = "android", target_os = "linux")
+            ))]
+            normalized_cpu_ipc_ratios: BTreeMap::new(),
+            pci_boot_framebuffer: true,
+            pci_config: Default::default(),
+            pflash_block_size: 0,
+            pflash_image: None,
+            pstore: None,
+            pvm_fw: None,
+            rt_cpus: Default::default(),
+            simplefb: None,
+            smbios: Default::default(),
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            sve_config: Default::default(),
+            swiotlb: Some(64 << 20),
+            tpm2_state_path: None,
+            vcpu_affinity: None,
+            vcpu_count: 1,
+            #[cfg(all(
+                any(target_arch = "arm", target_arch = "aarch64"),
+                any(target_os = "android", target_os = "linux")
+            ))]
+            vcpu_domain_paths: BTreeMap::new(),
+            #[cfg(all(
+                any(target_arch = "arm", target_arch = "aarch64"),
+                any(target_os = "android", target_os = "linux")
+            ))]
+            vcpu_domains: BTreeMap::new(),
+            #[cfg(all(
+                any(target_arch = "arm", target_arch = "aarch64"),
+                any(target_os = "android", target_os = "linux")
+            ))]
+            virt_cpufreq_v2: false,
+            vm_image,
+        }
+    }
+
+    #[test]
+    fn guest_memory_layout_allocates_pci_boot_fb_for_bios() {
+        let bios = std::fs::File::open("/dev/null").unwrap();
+        let components = test_vm_components(VmImage::Bios(bios), 512 << 20);
+        let arch_memory_layout =
+            <AArch64 as arch::LinuxArch>::arch_memory_layout(&components).unwrap();
+        let regions = <AArch64 as arch::LinuxArch>::guest_memory_layout(
+            &components,
+            &arch_memory_layout,
+            &StubGunyahHypervisor,
+        )
+        .unwrap();
+        let fb = regions
+            .iter()
+            .find(|(_, _, opts)| opts.purpose == MemoryRegionPurpose::PciBootFramebuffer)
+            .expect("VmImage::Bios with pci_boot_framebuffer must allocate PciBootFramebuffer");
+        assert_eq!(fb.1, 64 << 20);
+        assert!(fb.0.offset() >= (1u64 << 32));
+        assert_eq!(fb.0.offset() % (64 << 20), 0);
+    }
+
+    #[test]
+    fn guest_memory_layout_skips_pci_boot_fb_for_direct_kernel() {
+        let kernel = std::fs::File::open("/dev/null").unwrap();
+        let components = test_vm_components(VmImage::Kernel(kernel), 4096 << 20);
+        let arch_memory_layout =
+            <AArch64 as arch::LinuxArch>::arch_memory_layout(&components).unwrap();
+        let regions = <AArch64 as arch::LinuxArch>::guest_memory_layout(
+            &components,
+            &arch_memory_layout,
+            &StubGunyahHypervisor,
+        )
+        .unwrap();
+        assert!(
+            regions
+                .iter()
+                .all(|(_, _, opts)| opts.purpose != MemoryRegionPurpose::PciBootFramebuffer),
+            "VmImage::Kernel must not allocate PciBootFramebuffer"
+        );
     }
 }

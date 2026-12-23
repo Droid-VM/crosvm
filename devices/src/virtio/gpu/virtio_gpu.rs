@@ -249,6 +249,11 @@ struct VirtioGpuResource {
     // host addresses.
     backing_iovecs: Option<Vec<(GuestAddress, usize)>>,
 
+    // True for resources created via VIRTIO_GPU_CMD_RESOURCE_CREATE_2D (e.g. UEFI GOP linear
+    // framebuffer). Used when re-presenting on late consumer arrival so direct guest writes to
+    // the backing store are synced into rutabaga before readback.
+    is_2d: bool,
+
     // Ranges of a growable pool this resource holds a reference on, so unref_resource can release
     // exactly what create took. Kept separately from backing_iovecs, which a blob does not
     // necessarily set and which detach_backing clears independently.
@@ -299,6 +304,7 @@ impl VirtioGpuResource {
             rutabaga_external_mapping: false,
             pool_offset: None,
             backing_iovecs: None,
+            is_2d: false,
             pool_refs: None,
             pool_scanout_iovecs: None,
             scanout_blob_map: None,
@@ -1617,6 +1623,16 @@ impl VirtioGpu {
             let Some(resource) = self.resources.get_mut(&resource_id.get()) else {
                 continue;
             };
+            if resource.is_2d
+                && resource.backing_iovecs.is_some()
+                && resource.scanout_data.is_none()
+                && resource.pool_scanout_iovecs.is_none()
+                && scanout.width > 0
+                && scanout.height > 0
+            {
+                let transfer = Transfer3D::new_2d(0, 0, scanout.width, scanout.height, 0);
+                let _ = self.rutabaga.transfer_write(0, resource_id.get(), transfer);
+            }
             if let Err(e) = scanout.flush(&self.display, resource, &mut self.rutabaga) {
                 warn!("re-presenting scanout {} for an arriving consumer failed: {:?}", id, e);
             }
@@ -1810,12 +1826,28 @@ impl VirtioGpu {
     /// (such as when DroidVM reopens its display Activity after backgrounding) so an idle guest
     /// desktop appears immediately instead of waiting for the next guest `RESOURCE_FLUSH`.
     pub fn re_present_scanouts(&mut self) {
-        let active_ids: Vec<u32> = self
+        let active_ids: Vec<(u32, u32, u32)> = self
             .scanouts
             .values()
-            .filter_map(|scanout| scanout.resource_id.map(|id| id.get()))
+            .filter_map(|scanout| {
+                scanout
+                    .resource_id
+                    .map(|id| (id.get(), scanout.width, scanout.height))
+            })
             .collect();
-        for resource_id in active_ids {
+        for (resource_id, width, height) in active_ids {
+            if let Some(resource) = self.resources.get(&resource_id) {
+                if resource.is_2d
+                    && resource.backing_iovecs.is_some()
+                    && resource.scanout_data.is_none()
+                    && resource.pool_scanout_iovecs.is_none()
+                    && width > 0
+                    && height > 0
+                {
+                    let transfer = Transfer3D::new_2d(0, 0, width, height, 0);
+                    let _ = self.rutabaga.transfer_write(0, resource_id, transfer);
+                }
+            }
             if let Err(e) = self.flush_resource(resource_id) {
                 base::debug!(
                     "re_present_scanouts: flush res {} skipped: {:?}",
@@ -2047,6 +2079,20 @@ impl VirtioGpu {
     /// Rutabaga backend.
     pub fn poll_descriptor(&self) -> Option<SafeDescriptor> {
         self.rutabaga.poll_descriptor().map(to_safe_descriptor)
+    }
+
+    /// Creates a 2D resource using rutabaga and marks it as 2D guest-backed so late consumer
+    /// re-present can refresh rutabaga from its backing store before readback.
+    pub fn resource_create_2d(
+        &mut self,
+        resource_id: u32,
+        resource_create_3d: ResourceCreate3D,
+    ) -> VirtioGpuResult {
+        let res = self.resource_create_3d(resource_id, resource_create_3d)?;
+        if let Some(resource) = self.resources.get_mut(&resource_id) {
+            resource.is_2d = true;
+        }
+        Ok(res)
     }
 
     /// Creates a 3D resource with the given properties and resource_id.
