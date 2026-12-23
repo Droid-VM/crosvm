@@ -1273,6 +1273,7 @@ struct BootLinearFb {
     surface_id: Option<u32>,
     staging: Vec<u8>,
     last_hash: Option<u64>,
+    unchanged_polls: u32,
 }
 
 /// Handles functionality related to displays, input events and hypervisor memory management.
@@ -2786,21 +2787,37 @@ impl VirtioGpu {
         }
     }
 
+    pub fn boot_linear_fb_poll_interval(&self) -> std::time::Duration {
+        match &self.boot_linear_fb {
+            Some(fb) if fb.unchanged_polls >= 25 => std::time::Duration::from_millis(250),
+            _ => std::time::Duration::from_millis(80),
+        }
+    }
+
     pub fn poll_boot_linear_fb(&mut self, mem: &GuestMemory) {
         let fb = match self.boot_linear_fb.as_mut() {
             Some(fb) => fb,
             None => return,
         };
         if !self.display.borrow().has_consumer() {
+            // Repaint immediately once a display consumer reconnects.
+            fb.last_hash = None;
+            fb.unchanged_polls = 25;
             return;
         }
-        // Gunyah Protected safety (M3): when SharedFramebuffer / protected non-RAM pools
-        // are present alongside lent GuestMemoryRegion, ensure every iovec stays inside a
-        // non-lent region (never touch lent GuestMemoryRegion under protected Gunyah).
-        let has_shared_fb = mem
-            .regions()
-            .any(|r| r.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer);
-        if has_shared_fb {
+        // Gunyah Protected safety (M3): when ProtectedFirmwareRegion, PciBootFramebuffer,
+        // or SharedFramebuffer is present alongside lent GuestMemoryRegion, ensure every
+        // iovec stays strictly inside a non-lent shared region (never touch lent
+        // GuestMemoryRegion under protected Gunyah, which triggers an uncatchable SIGBUS).
+        let require_shared_region = mem.regions().any(|r| {
+            matches!(
+                r.options.purpose,
+                vm_memory::MemoryRegionPurpose::ProtectedFirmwareRegion
+                    | vm_memory::MemoryRegionPurpose::PciBootFramebuffer
+                    | vm_memory::MemoryRegionPurpose::SharedFramebuffer
+            )
+        });
+        if require_shared_region {
             let all_shared = fb.iovecs.iter().all(|&(addr, len)| {
                 let end = match addr.0.checked_add(len as u64) {
                     Some(e) => e,
@@ -2855,6 +2872,7 @@ impl VirtioGpu {
             hash = hash.wrapping_mul(0x100000001b3);
         }
         if fb.last_hash == Some(hash) && fb.surface_id.is_some() {
+            fb.unchanged_polls = fb.unchanged_polls.saturating_add(1);
             return;
         }
 
@@ -2887,6 +2905,7 @@ impl VirtioGpu {
         };
         let _ = display.present_frame(surface_id, &frame);
         fb.last_hash = Some(hash);
+        fb.unchanged_polls = 0;
     }
 
     pub fn reset(&mut self) -> anyhow::Result<()> {
@@ -2923,6 +2942,7 @@ impl VirtioGpu {
                                 surface_id: None,
                                 staging: Vec::new(),
                                 last_hash: None,
+                                unchanged_polls: 0,
                             });
                         }
                     }

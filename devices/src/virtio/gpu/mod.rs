@@ -1616,7 +1616,7 @@ impl Worker {
             } else if self.state.virtio_gpu.has_boot_linear_fb() {
                 match self
                     .request_receiver
-                    .recv_timeout(std::time::Duration::from_millis(80))
+                    .recv_timeout(self.state.virtio_gpu.boot_linear_fb_poll_interval())
                 {
                     Ok(r) => r,
                     Err(mpsc::RecvTimeoutError::Timeout) => {

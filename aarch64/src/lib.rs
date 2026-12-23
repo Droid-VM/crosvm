@@ -1176,7 +1176,10 @@ impl arch::LinuxArch for AArch64 {
             // dxgkrnl hand POST display ownership directly to the WDDM driver and tear down
             // BasicDisplay. Headless VMs (pci_boot_framebuffer == false) skip this allocation.
             const PCI_BOOT_FB_SIZE: u64 = 64 * 1024 * 1024;
-            let fb_addr = top.next_multiple_of(PCI_BOOT_FB_SIZE);
+            // Must sit at >= 4 GiB so EDK2's FdtPciHostBridgeLib exposes it as PMemAbove4G
+            // (PciRootBridgeIo rejects PMemAbove4G.Base < SIZE_4GB and FdtPciHostBridgeLib
+            // skips sub-4 GiB MMIO64 ranges when MMIO32 is already present).
+            let fb_addr = top.max(1u64 << 32).next_multiple_of(PCI_BOOT_FB_SIZE);
             memory_regions.push((
                 GuestAddress(fb_addr),
                 PCI_BOOT_FB_SIZE,
