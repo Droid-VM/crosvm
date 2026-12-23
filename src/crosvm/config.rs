@@ -1180,6 +1180,9 @@ mod media_device_config_tests {
 #[derive(Clone, Debug, Serialize, Deserialize, FromKeyValues)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct SimplefbConfig {
+    /// Present the firmware framebuffer on the VirtIO GPU's display exporter.
+    #[serde(default, alias = "gpu-boot-bar")]
+    pub gpu_boot_display: bool,
     pub width: u32,
     pub height: u32,
     #[serde(default = "default_simplefb_format")]

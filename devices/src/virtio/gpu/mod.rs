@@ -186,6 +186,7 @@ pub struct VirtioScanoutBlobData {
     pub drm_format: DrmFormat,
     pub strides: [u32; 4],
     pub offsets: [u32; 4],
+    pub rotation: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1108,6 +1109,10 @@ impl Frontend {
                     drm_format,
                     strides,
                     offsets,
+                    rotation: match info.padding.to_native() {
+                        n @ 0x4456_5201..=0x4456_5203 => n & 3,
+                        _ => 0,
+                    },
                 };
 
                 self.virtio_gpu
@@ -1433,6 +1438,18 @@ struct GpuDeactivationResources {
     queues: Option<Vec<Queue>>,
 }
 
+const BOOT_FRAME_INTERVAL: Duration = Duration::from_millis(66);
+
+struct BootFramebuffer {
+    memory: GuestMemory,
+    address: GuestAddress,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixels: Vec<u8>,
+    last_present: Option<std::time::Instant>,
+}
+
 struct Worker {
     request_receiver: mpsc::Receiver<WorkerRequest>,
     response_sender: mpsc::Sender<anyhow::Result<WorkerResponse>>,
@@ -1447,6 +1464,7 @@ struct Worker {
     #[cfg(windows)]
     gpu_display_wait_descriptor_ctrl_rd: RecvTube,
     activation_resources: Option<GpuActivationResources>,
+    boot_framebuffer: Option<BootFramebuffer>,
     boot_fb_mem: Option<GuestMemory>,
 }
 
@@ -1487,6 +1505,7 @@ impl Worker {
         #[cfg(windows)] gpu_display_wait_descriptor_ctrl_wr: SendTube,
         snapshot_scratch_directory: Option<PathBuf>,
         dmabuf_import_capped: bool,
+        boot_framebuffer: Option<BootFramebuffer>,
     ) -> anyhow::Result<Worker> {
         let fence_state = Arc::new(Mutex::new(Default::default()));
         let fence_handler_resources = Arc::new(Mutex::new(None));
@@ -1533,8 +1552,41 @@ impl Worker {
             #[cfg(windows)]
             gpu_display_wait_descriptor_ctrl_rd,
             activation_resources: None,
+            boot_framebuffer,
             boot_fb_mem: None,
         })
+    }
+
+    fn boot_frame_pending(&self) -> bool {
+        self.boot_framebuffer.is_some() && self.state.virtio_gpu.boot_surface_available()
+    }
+
+    fn present_boot_frame(state: &mut Frontend, boot_framebuffer: &mut Option<BootFramebuffer>) {
+        let Some(fb) = boot_framebuffer.as_mut() else { return };
+        if !state.virtio_gpu.boot_surface_available() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if fb.last_present.is_some_and(|last| now - last < BOOT_FRAME_INTERVAL) {
+            return;
+        }
+        fb.last_present = Some(now);
+        let result = fb.memory.read_exact_at_addr(&mut fb.pixels, fb.address)
+            .context("reading GPU boot framebuffer")
+            .and_then(|()| {
+                state.virtio_gpu.present_boot_frame(&ScanoutFrame {
+                    bytes: &fb.pixels,
+                    stride: fb.stride,
+                    width: fb.width,
+                    height: fb.height,
+                    fourcc: DRM_FORMAT_XRGB8888,
+                    damage: Damage::Full,
+                }).context("presenting GPU boot framebuffer")
+            });
+        if let Err(err) = result {
+            warn!("{err:#}");
+            *boot_framebuffer = None;
+        }
     }
 
     fn run(&mut self) {
@@ -1549,7 +1601,19 @@ impl Worker {
         // simplefb screen has its own exporter to paint it on. This device's screen keeps the
         // last frame the firmware put there, and nothing about that is this thread's to fix.
         loop {
-            let request = if self.state.virtio_gpu.has_boot_linear_fb() {
+            let request = if self.boot_frame_pending() {
+                Self::present_boot_frame(&mut self.state, &mut self.boot_framebuffer);
+                match self.request_receiver.recv_timeout(BOOT_FRAME_INTERVAL) {
+                    Ok(request) => request,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if matches!(self.state.process_display(), ProcessDisplayResult::CloseRequested) {
+                            let _ = self.exit_evt_wrtube.send::<VmEventType>(&VmEventType::Exit);
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else if self.state.virtio_gpu.has_boot_linear_fb() {
                 match self
                     .request_receiver
                     .recv_timeout(std::time::Duration::from_millis(80))
@@ -1780,7 +1844,13 @@ impl Worker {
             // A pending flip fence bounds the wait: its fd wakes us the moment the display is
             // done, and the deadline turns a fence that never fires into a bounded hiccup
             // instead of a frozen guest compositor.
-            let events = match self.state.next_flip_fence_deadline() {
+            Self::present_boot_frame(&mut self.state, &mut self.boot_framebuffer);
+            let mut deadline = self.state.next_flip_fence_deadline();
+            if self.boot_framebuffer.is_some() && self.state.virtio_gpu.boot_surface_available() {
+                let boot_deadline = std::time::Instant::now() + BOOT_FRAME_INTERVAL;
+                deadline = Some(deadline.map_or(boot_deadline, |deadline| deadline.min(boot_deadline)));
+            }
+            let events = match deadline {
                 Some(deadline) => {
                     let timeout = deadline
                         .saturating_duration_since(std::time::Instant::now())
@@ -2206,6 +2276,8 @@ pub struct Gpu {
     /// about how its frames leave. Set after construction because that is where a caller can read
     /// the binding -- `Gpu::new` takes the display backends but not the config they came from.
     dmabuf_import_capped: bool,
+    boot_framebuffer: Option<BootFramebuffer>,
+    boot_framebuffer_offset: Option<u64>,
 }
 
 /// Default real time priority for the virtio-gpu worker thread.
@@ -2279,6 +2351,33 @@ fn set_gpu_worker_rt_prio() {
 const DEFAULT_VRAM_MB: u64 = 2048;
 
 impl Gpu {
+    pub fn reserve_boot_framebuffer_bar_tail(&mut self, region_size: usize) {
+        self.boot_framebuffer_offset = self.pci_bar_size.checked_next_power_of_two()
+            .and_then(|bar_size| super::gpu_boot_framebuffer_offset(bar_size, region_size as u64));
+    }
+
+    pub fn set_boot_framebuffer(
+        &mut self,
+        memory: GuestMemory,
+        address: GuestAddress,
+        width: u32,
+        height: u32,
+        stride: u32,
+        region_size: usize,
+    ) -> anyhow::Result<()> {
+        let length = (stride as usize).checked_mul(height as usize)
+            .filter(|&length| length != 0 && length <= region_size)
+            .context("invalid GPU boot framebuffer size")?;
+        anyhow::ensure!(width != 0 && width.checked_mul(4).is_some_and(|bytes| bytes <= stride),
+            "invalid GPU boot framebuffer stride");
+        self.boot_framebuffer = Some(BootFramebuffer {
+            memory, address, width, height, stride,
+            pixels: vec![0; length],
+            last_present: None,
+        });
+        Ok(())
+    }
+
     /// Resolve the host3d VRAM budget advertised to the guest KMD (MiB).
     /// Precedence: explicit `--gpu vram-mb=` > `DROIDVM_VRAM_MB` env var > `DEFAULT_VRAM_MB`.
     pub fn resolved_vram_mb(vram_mb: Option<u64>) -> u64 {
@@ -2321,8 +2420,17 @@ impl Gpu {
         let num_scanouts = if display_params.is_empty() {
             0
         } else {
-            VIRTIO_GPU_MAX_SCANOUTS as u32
+            // Report the displays that actually exist. Announcing the 16-scanout
+            // maximum makes the WDDM guest build 16x16 = 256 possible paths, and
+            // Windows 11's display settings page fails to enumerate them (every
+            // control comes up blank).
+            core::cmp::min(display_params.len(), VIRTIO_GPU_MAX_SCANOUTS) as u32
         };
+        info!(
+            "virtio-gpu: reporting {} scanout(s) for {} display param(s)",
+            num_scanouts,
+            display_params.len()
+        );
         if display_params.is_empty() {
             display_params.push(Default::default());
         }
@@ -2423,6 +2531,8 @@ impl Gpu {
             snapshot_scratch_directory: gpu_parameters.snapshot_scratch_path.clone(),
             dmabuf_import_capped: false,
             display_taps: Vec::new(),
+            boot_framebuffer: None,
+            boot_framebuffer_offset: None,
         }
     }
 
@@ -2530,6 +2640,7 @@ impl Gpu {
         let udmabuf = self.udmabuf;
         let snapshot_scratch_directory = self.snapshot_scratch_directory.clone();
         let dmabuf_import_capped = self.dmabuf_import_capped;
+        let boot_framebuffer = self.boot_framebuffer.take();
 
         #[cfg(windows)]
         let mut wndproc_thread = self.wndproc_thread.take();
@@ -2595,6 +2706,7 @@ impl Gpu {
                 gpu_display_wait_descriptor_ctrl_wr,
                 snapshot_scratch_directory,
                 dmabuf_import_capped,
+                boot_framebuffer,
             )
             .expect("Failed to create virtio gpu worker thread");
 
@@ -2848,7 +2960,7 @@ impl VirtioDevice for Gpu {
     fn get_shared_memory_region(&self) -> Option<SharedMemoryRegion> {
         Some(SharedMemoryRegion {
             id: VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
-            length: self.pci_bar_size,
+            length: self.boot_framebuffer_offset.map_or(self.pci_bar_size, |offset| offset.min(self.pci_bar_size)),
         })
     }
 

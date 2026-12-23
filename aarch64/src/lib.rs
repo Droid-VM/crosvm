@@ -1542,6 +1542,67 @@ impl arch::LinuxArch for AArch64 {
             )
             .map_err(Error::CreatePciRoot)?;
 
+        // Alias the boot framebuffer at the reserved end of the existing GPU
+        // shared-memory BAR. Keep the FDT reservation on the original RAM range.
+        let mut boot_framebuffer_bar = None;
+        if matches!(vm.hypervisor_kind(), HypervisorKind::Gunyah)
+            && components.simplefb.as_ref().is_some_and(|fb| fb.gpu_boot_in_bar)
+        {
+            if let Some(region) = mem.regions()
+                .find(|region| region.options.purpose == MemoryRegionPurpose::SharedFramebuffer)
+            {
+                let gpu_bars: Vec<_> = (0..32)
+                    .flat_map(|dev| (0..8).map(move |func| PciAddress { bus: 0, dev, func }))
+                    .filter(|&address| pci.config_space_read(address, 0) == 0x1050_1af4)
+                    .filter_map(|address| {
+                        let allocation = resources::Alloc::PciBar {
+                            bus: address.bus,
+                            dev: address.dev,
+                            func: address.func,
+                            bar: 2, // VirtIO host-visible shared-memory BAR
+                        };
+                        system_allocator.mmio_allocator(MmioType::High)
+                            .get(&allocation)
+                            .map(|(range, _)| *range)
+                    })
+                    .collect();
+                if let [bar] = gpu_bars.as_slice() {
+                    let result = (|| -> anyhow::Result<u64> {
+                        let aperture_size = bar.end - bar.start + 1;
+                        let tail = devices::virtio::gpu_boot_framebuffer_offset(aperture_size, region.size as u64)
+                            .ok_or_else(|| anyhow::anyhow!("boot framebuffer would change the BAR size"))?;
+                        // The vCPUs have not started, so use the host allocation and
+                        // let EDK2 verify that firmware kept it at the same address.
+                        let alias = bar.start.checked_add(tail)
+                            .ok_or_else(|| anyhow::anyhow!("boot framebuffer address overflow"))?;
+                        let end = alias.checked_add(region.size as u64 - 1)
+                            .ok_or_else(|| anyhow::anyhow!("boot framebuffer range overflow"))?;
+                        anyhow::ensure!(end <= bar.end, "boot framebuffer exceeds GPU BAR2");
+                        let (backing, offset) = mem.offset_from_base(region.guest_addr)?;
+                        let file = File::from(base::SafeDescriptor::try_from(
+                            backing as &dyn base::AsRawDescriptor,
+                        )?);
+                        let mapping = MemoryMappingBuilder::new(region.size)
+                            .from_file(&file)
+                            .offset(offset)
+                            .align(2 << 20)
+                            .build()?;
+                        vm.set_boot_framebuffer(GuestAddress(alias), Box::new(mapping))?;
+                        Ok(alias)
+                    })();
+                    match result {
+                        Ok(alias) => {
+                            base::info!("GPU-BOOT-BAR: queued BAR2 tail at {alias:#x} ({} bytes)", region.size);
+                            boot_framebuffer_bar = Some(alias);
+                        }
+                        Err(error) => base::warn!("GPU-BOOT-BAR: keeping the RAM framebuffer: {error:#}"),
+                    }
+                } else {
+                    base::debug!("GPU-BOOT-BAR: found {} GPU framebuffer apertures", gpu_bars.len());
+                }
+            }
+        }
+
         let pci_root = Arc::new(Mutex::new(pci));
         let pci_bus = Arc::new(Mutex::new(PciConfigMmio::new(pci_root.clone(), 12)));
         let (platform_devices, others): (Vec<_>, Vec<_>) = others
@@ -2218,6 +2279,7 @@ impl arch::LinuxArch for AArch64 {
                 fdt::SimplefbDtConfig {
                     addr: fb_addr,
                     size: fb_alloc,
+                    pci_bar: boot_framebuffer_bar,
                     width: sfb.width,
                     height: sfb.height,
                     stride,

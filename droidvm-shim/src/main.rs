@@ -297,6 +297,17 @@ pub extern "C" fn shim_main(dtb: *mut u8) -> u64 {
                 Err(rm::Error::Send(e)) => die(e, "could not send MEM_ACCEPT to the resource manager"),
             }
         }
+        let fb = h.framebuffer;
+        if fb.size != 0 {
+            let accepted = rm.mem_accept(fb.handle, fb.base, fb.size).is_ok();
+            if accepted && tree.publish_boot_framebuffer(fb.base).is_ok() {
+                uart_str("SHIM: accepted GPU framebuffer at ");
+                uart_hex(fb.base);
+                uart_str("\r\n");
+            } else {
+                uart_str("SHIM: keeping RAM framebuffer\r\n");
+            }
+        }
         h.status = SHIM_STATUS_ACCEPTED;
         handoff_sync();
         uart_str("SHIM: accepted\r\n");

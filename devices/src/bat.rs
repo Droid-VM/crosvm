@@ -85,6 +85,10 @@ struct GoldfishBatteryState {
     initialized: bool,
     // bat_config is used for goldfish battery to report fake battery to the guest.
     bat_config: BatConfig,
+    #[serde(default)]
+    charge_full_design: u32,
+    #[serde(default)]
+    voltage_design: u32,
 }
 
 macro_rules! create_battery_func {
@@ -132,6 +136,8 @@ impl GoldfishBatteryState {
     );
 
     create_battery_func!(set_charge_full, charge_full, u32, BATTERY_STATUS_CHANGED);
+    create_battery_func!(set_charge_full_design, charge_full_design, u32, BATTERY_STATUS_CHANGED);
+    create_battery_func!(set_voltage_design, voltage_design, u32, BATTERY_STATUS_CHANGED);
 
     create_battery_func!(set_bat_config, bat_config, BatConfig, BATTERY_INT_MASK);
 }
@@ -174,6 +180,9 @@ const BATTERY_CURRENT_NOW: u32 = 0x30;
 const BATTERY_CURRENT_AVG: u32 = 0x34;
 const BATTERY_CHARGE_FULL_UAH: u32 = 0x38;
 const BATTERY_CYCLE_COUNT: u32 = 0x40;
+// DroidVMBatteryAcpiDxe GBAT.BDCH / GBAT.BDVL. ASL handles unknown (0).
+const BATTERY_DESIGN_CHARGE_UAH: u32 = 0x44;
+const BATTERY_DESIGN_VOLTAGE_UV: u32 = 0x48;
 
 /// Goldfish Battery interrupt bits
 const BATTERY_STATUS_CHANGED: u32 = 1 << 0;
@@ -324,6 +333,8 @@ fn command_monitor(
                             inject_irq |= bat_state.set_current(battery_data.current);
                             inject_irq |= bat_state.set_charge_counter(battery_data.charge_counter);
                             inject_irq |= bat_state.set_charge_full(battery_data.charge_full);
+                            inject_irq |= bat_state.set_charge_full_design(battery_data.charge_full_design);
+                            inject_irq |= bat_state.set_voltage_design(battery_data.voltage_design);
                         }
                         None => {
                             inject_irq |= bat_state.set_present(0);
@@ -389,6 +400,8 @@ impl GoldfishBattery {
             current: 0,
             charge_counter: 0,
             charge_full: 0,
+            charge_full_design: 0,
+            voltage_design: 0,
             initialized: false,
             bat_config: BatConfig::Real,
         }));
@@ -479,6 +492,8 @@ impl GoldfishBattery {
                         bat_state.set_current(battery_data.current);
                         bat_state.set_charge_counter(battery_data.charge_counter);
                         bat_state.set_charge_full(battery_data.charge_full);
+                        bat_state.set_charge_full_design(battery_data.charge_full_design);
+                        bat_state.set_voltage_design(battery_data.voltage_design);
                     }
                     None => {
                         bat_state.set_present(0);
@@ -576,6 +591,8 @@ impl BusDevice for GoldfishBattery {
             BATTERY_CURRENT_AVG => 0,
             BATTERY_CHARGE_FULL_UAH => self.state.lock().charge_full,
             BATTERY_CYCLE_COUNT => 0,
+            BATTERY_DESIGN_CHARGE_UAH => self.state.lock().charge_full_design,
+            BATTERY_DESIGN_VOLTAGE_UV => self.state.lock().voltage_design,
             _ => {
                 warn!("{}: unsupported read address {}", self.debug_label(), info);
                 return;
@@ -727,6 +744,8 @@ mod tests {
                     current: 0,
                     charge_counter: 0,
                     charge_full: 0,
+                    charge_full_design: 0,
+                    voltage_design: 0,
                 }),
             })
         }

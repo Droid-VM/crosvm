@@ -368,6 +368,7 @@ pub struct PciConfig {
 /// Simple framebuffer parameters for the guest.
 #[derive(Clone, Debug)]
 pub struct SimplefbParams {
+    pub gpu_boot_in_bar: bool,
     pub width: u32,
     pub height: u32,
     pub format: String,

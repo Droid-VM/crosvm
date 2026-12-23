@@ -460,6 +460,7 @@ pub struct GunyahVm {
     /// Re-sharing a label drops the previous backing (host already reclaimed it),
     /// so this does not grow with blob map/unmap churn.
     blob_regions: Arc<Mutex<BTreeMap<u32, Box<dyn MappedRegion>>>>,
+    boot_framebuffer: Arc<Mutex<Option<(GuestAddress, Box<dyn MappedRegion>)>>>,
     /// Long-term pins held over runtime-shared blobs between the SHARE ioctl and the guest's
     /// accept, keyed by the same label as `blob_regions`. See `pin.rs`.
     blob_pins: Arc<Mutex<BTreeMap<u32, pin::LongtermPin>>>,
@@ -945,6 +946,7 @@ impl GunyahVm {
             mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
             pinned_regions: Arc::new(Mutex::new(Vec::new())),
             blob_regions: Arc::new(Mutex::new(BTreeMap::new())),
+            boot_framebuffer: Arc::new(Mutex::new(None)),
             blob_pins: Arc::new(Mutex::new(BTreeMap::new())),
             routes: Arc::new(Mutex::new(HashSet::new())),
             hv_cfg: cfg,
@@ -1083,6 +1085,7 @@ impl GunyahVm {
             mem_slot_gaps: self.mem_slot_gaps.clone(),
             pinned_regions: self.pinned_regions.clone(),
             blob_regions: self.blob_regions.clone(),
+            boot_framebuffer: self.boot_framebuffer.clone(),
             blob_pins: self.blob_pins.clone(),
             routes: self.routes.clone(),
             hv_cfg: self.hv_cfg,
@@ -1336,6 +1339,32 @@ impl GunyahVm {
                     .ok_or_else(|| Error::new(EINVAL))?,
             )
             .map_err(|_| Error::new(EINVAL))?;
+            if let Some((address, mapping)) = self.boot_framebuffer.lock().take() {
+                let size = mapping.size() as u64;
+                match self.share_blob(address, mapping, None, 0, false, false) {
+                    Ok(handle) => {
+                        let parcel = abi::ShimParcel {
+                            handle,
+                            reserved: 0,
+                            base: address.offset(),
+                            size,
+                        };
+                        let dst = ho
+                            .checked_add(core::mem::offset_of!(abi::ShimHandoff, framebuffer) as u64)
+                            .ok_or_else(|| Error::new(EINVAL))?;
+                        // SAFETY: ShimParcel is repr(C) with initialized integer fields and no padding.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                (&parcel as *const abi::ShimParcel).cast::<u8>(),
+                                core::mem::size_of::<abi::ShimParcel>(),
+                            )
+                        };
+                        mem.write_all_at_addr(bytes, dst).map_err(|_| Error::new(EINVAL))?;
+                        base::info!("GH-SHIM: offered GPU framebuffer at {:#x}", address.offset());
+                    }
+                    Err(error) => base::warn!("GH-SHIM: boot framebuffer SHARE failed: {error}"),
+                }
+            }
             // Last, and only now.
             mem.write_obj_at_addr(
                 1u64,
@@ -1759,6 +1788,7 @@ impl Vm for GunyahVm {
             mem_slot_gaps: self.mem_slot_gaps.clone(),
             pinned_regions: self.pinned_regions.clone(),
             blob_regions: self.blob_regions.clone(),
+            boot_framebuffer: self.boot_framebuffer.clone(),
             blob_pins: self.blob_pins.clone(),
             routes: self.routes.clone(),
             hv_cfg: self.hv_cfg,

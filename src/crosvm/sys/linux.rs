@@ -602,6 +602,7 @@ fn create_virtio_devices(
             let gpu_dev = create_gpu_device(
                 cfg,
                 vm.get_memory(),
+                matches!(vm.hypervisor_kind(), hypervisor::HypervisorKind::Gunyah),
                 vm_evt_wrtube,
                 gpu_control_device_tube,
                 resource_bridges,
@@ -2217,6 +2218,17 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         no_rtc: cfg.no_rtc,
         smbios: cfg.smbios.clone(),
         simplefb: cfg.simplefb.as_ref().map(|s| arch::SimplefbParams {
+            gpu_boot_in_bar: {
+                #[cfg(feature = "gpu")]
+                {
+                    s.gpu_boot_display && !cfg.virtio_mmio_gpu
+                        && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping)
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    false
+                }
+            },
             width: s.width,
             height: s.height,
             format: s.format.clone(),
@@ -4555,6 +4567,16 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     let _simplefb_display_thread = (|| -> Option<std::thread::JoinHandle<()>> {
         let sfb_cfg = cfg.simplefb.as_ref()?;
+        // With `gpu-boot-display` the firmware framebuffer is presented through the GPU's own
+        // scanout (the boot framebuffer in devices/src/virtio/gpu), which retires the picture for
+        // good once the guest's GPU attaches a scanout resource. This bridge presents the same
+        // memory on a surface of its own at a fixed rate and has no such retirement: running both
+        // puts the firmware picture back over the guest's screen the moment the guest stops
+        // presenting (a desktop that went idle), which reads as the VM falling back to firmware.
+        if sfb_cfg.gpu_boot_display {
+            info!("simplefb: gpu-boot-display presents the firmware frame through the GPU scanout; bridge skipped");
+            return None;
+        }
         let guest_mem = linux.vm.get_memory().clone();
         let bpp = arch::simplefb_bpp(sfb_cfg.format.as_str());
         // Padded to the alignment the GPU transport needs (see `arch::simplefb_stride`). Taken from

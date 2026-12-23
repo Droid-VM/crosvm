@@ -123,6 +123,7 @@ extern "C" {
         surface: *mut AndroidDisplaySurface,
     );
 
+    fn set_android_scanout_rotation(ctx: *mut AndroidDisplayContext, rotation: u32);
     fn set_android_surface_buffer_format(
         ctx: *mut AndroidDisplayContext,
         surface: *mut AndroidDisplaySurface,
@@ -272,6 +273,10 @@ impl GpuDisplaySurface for AndroidSurface {
         unsafe {
             set_android_surface_position(self.context.0.as_ptr(), x.max(0) as u32, y.max(0) as u32)
         };
+    }
+
+    fn set_scanout_rotation(&mut self, rotation: u32) {
+        unsafe { set_android_scanout_rotation(self.context.0.as_ptr(), rotation) };
     }
 
     fn set_buffer_fourcc(&mut self, fourcc: u32) {

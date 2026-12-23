@@ -11,3 +11,6 @@ pub mod host_backend;
 pub mod transfer;
 pub mod utils;
 pub mod uvc_backend;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod hid_sensor;
+mod virtual_transfer;

@@ -77,7 +77,7 @@ impl EventHandler for UsbUtilEventHandler {
                 .context("FidoDeviceEventHandler failed to read hidraw device"),
             // The UVC camera has no host descriptor to wait on: its transfers
             // complete on the xhci job queue.
-            BackendDeviceType::UvcDevice(_) => Ok(()),
+            BackendDeviceType::UvcDevice(_) | BackendDeviceType::HidSensor(_) => Ok(()),
         }
     }
 }
