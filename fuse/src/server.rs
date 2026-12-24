@@ -238,6 +238,9 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
 
         let name = bytes_to_cstr(&buf)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         match self
             .fs
@@ -353,6 +356,9 @@ impl<F: FileSystem + Sync> Server<F> {
             .next()
             .ok_or(Error::MissingParameter)
             .and_then(bytes_to_cstr)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
         let linkname = iter
             .next()
             .ok_or(Error::MissingParameter)
@@ -395,6 +401,9 @@ impl<F: FileSystem + Sync> Server<F> {
             .next()
             .ok_or(Error::MissingParameter)
             .and_then(bytes_to_cstr)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         let split_pos = name.to_bytes_with_nul().len();
         let security_ctx = parse_selinux_xattr(&buf[split_pos..])?;
@@ -433,6 +442,9 @@ impl<F: FileSystem + Sync> Server<F> {
             .next()
             .ok_or(Error::MissingParameter)
             .and_then(bytes_to_cstr)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         let split_pos = name.to_bytes_with_nul().len();
         let security_ctx = parse_selinux_xattr(&buf[split_pos..])?;
@@ -496,11 +508,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.unlink(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name = bytes_to_cstr(&name)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
+        match self
+            .fs
+            .unlink(Context::from(in_header), in_header.nodeid.into(), name)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -514,11 +530,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.rmdir(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name = bytes_to_cstr(&name)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
+        match self
+            .fs
+            .rmdir(Context::from(in_header), in_header.nodeid.into(), name)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -549,13 +569,20 @@ impl<F: FileSystem + Sync> Server<F> {
             .ok_or(Error::MissingParameter)?;
 
         let (oldname, newname) = buf.split_at(split_pos);
+        let oldname = bytes_to_cstr(oldname)?;
+        let newname = bytes_to_cstr(newname)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, oldname)
+            .and_then(|()| check_entry_name(newdir, newname))
+        {
+            return reply_error(e, in_header.unique, w);
+        }
 
         match self.fs.rename(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(oldname)?,
+            oldname,
             newdir.into(),
-            bytes_to_cstr(newname)?,
+            newname,
             flags,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
@@ -589,11 +616,16 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
+        let name = bytes_to_cstr(&name)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.link(
             Context::from(in_header),
             oldnodeid.into(),
             in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
+            name,
         ) {
             Ok(entry) => {
                 let out = EntryOut::from(entry);
@@ -1348,6 +1380,9 @@ impl<F: FileSystem + Sync> Server<F> {
             .next()
             .ok_or(Error::MissingParameter)
             .and_then(bytes_to_cstr)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         let split_pos = name.to_bytes_with_nul().len();
         let security_ctx = parse_selinux_xattr(&buf[split_pos..])?;
@@ -1693,6 +1728,9 @@ impl<F: FileSystem + Sync> Server<F> {
             .next()
             .ok_or(Error::MissingParameter)
             .and_then(bytes_to_cstr)?;
+        if let Err(e) = check_entry_name(in_header.nodeid, name) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         let split_pos = name.to_bytes_with_nul().len();
         let security_ctx = parse_selinux_xattr(&buf[split_pos..])?;
@@ -1872,6 +1910,20 @@ fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
     // Convert to a `CStr` first so that we can drop the '\0' byte at the end
     // and make sure there are no interior '\0' bytes.
     CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
+}
+
+/// Checks a name the client gives for something in the directory `parent`.
+///
+/// The kernel client never sends anything but a single path component, but the client is the guest,
+/// and the file system hands the name to `openat` and friends: one with a `/` in it, or the root's
+/// `..`, would name something outside the shared directory. `..` anywhere else stays inside, and
+/// looking it up is how an exported directory finds its parent.
+fn check_entry_name(parent: u64, name: &CStr) -> io::Result<()> {
+    let name = name.to_bytes();
+    if name.contains(&b'/') || (parent == ROOT_ID && name == b"..") {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(())
 }
 
 fn add_dirent<W: Writer>(
@@ -2147,5 +2199,177 @@ mod tests {
 
         let res = parse_selinux_xattr(&v);
         assert!(matches!(res, Err(Error::InvalidHeaderLength)));
+    }
+
+    /// Answers every request that reaches it with `ENOSYS`.
+    struct NoFs;
+
+    struct NoEntries;
+
+    impl DirectoryIterator for NoEntries {
+        fn next(&mut self) -> Option<DirEntry> {
+            None
+        }
+    }
+
+    impl FileSystem for NoFs {
+        type Inode = u64;
+        type Handle = u64;
+        type DirIter = NoEntries;
+    }
+
+    struct Request<'a>(&'a [u8]);
+
+    impl io::Read for Request<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Reader for Request<'_> {}
+
+    impl ZeroCopyReader for Request<'_> {
+        fn read_to(&mut self, _: &mut std::fs::File, _: usize, _: u64) -> io::Result<usize> {
+            unreachable!()
+        }
+    }
+
+    struct Reply(Vec<u8>);
+
+    impl io::Write for Reply {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Writer for Reply {
+        type ClosureWriter = Self;
+
+        fn write_at<F>(&mut self, _: usize, _: F) -> io::Result<usize>
+        where
+            F: Fn(&mut Self) -> io::Result<usize>,
+        {
+            unreachable!()
+        }
+
+        fn has_sufficient_buffer(&self, _: u32) -> bool {
+            true
+        }
+    }
+
+    impl ZeroCopyWriter for Reply {
+        fn write_from(&mut self, _: &mut std::fs::File, _: usize, _: u64) -> io::Result<usize> {
+            unreachable!()
+        }
+    }
+
+    struct NoMapper;
+
+    impl Mapper for NoMapper {
+        fn map(&self, _: u64, _: usize, _: &dyn AsRawFd, _: u64, _: Protection) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn unmap(&self, _: u64, _: u64) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    /// Sends a request about `nodeid` and returns the errno in the reply.
+    fn errno(opcode: Opcode, nodeid: u64, args: &[u8], names: &[u8]) -> i32 {
+        let header = InHeader {
+            len: (size_of::<InHeader>() + args.len() + names.len()) as u32,
+            opcode: opcode as u32,
+            nodeid,
+            ..Default::default()
+        };
+        let request = [header.as_bytes(), args, names].concat();
+        let mut reply = Reply(Vec::new());
+        Server::new(NoFs)
+            .handle_message(Request(&request), &mut reply, NoMapper)
+            .unwrap();
+        -OutHeader::read_from_bytes(&reply.0).unwrap().error
+    }
+
+    #[test]
+    fn names_stay_in_the_shared_directory() {
+        const OTHER: u64 = ROOT_ID + 1;
+        let create = CreateIn::default();
+        let mknod = MknodIn::default();
+        let mkdir = MkdirIn::default();
+        let rename_from_root = RenameIn { newdir: OTHER };
+        let rename_to_root = RenameIn { newdir: ROOT_ID };
+        let rename2 = Rename2In {
+            newdir: ROOT_ID,
+            ..Default::default()
+        };
+        // The request, and what comes before and after the name under test.
+        let requests: &[(Opcode, u64, &[u8], &[u8], &[u8])] = &[
+            (Opcode::Lookup, ROOT_ID, &[], b"", b""),
+            (Opcode::Symlink, ROOT_ID, &[], b"", b"/target/../is/free\0"),
+            (
+                Opcode::Mknod,
+                ROOT_ID,
+                mknod.as_bytes(),
+                b"",
+                b"",
+            ),
+            (
+                Opcode::Mkdir,
+                ROOT_ID,
+                mkdir.as_bytes(),
+                b"",
+                b"",
+            ),
+            (Opcode::Unlink, ROOT_ID, &[], b"", b""),
+            (Opcode::Rmdir, ROOT_ID, &[], b"", b""),
+            (
+                Opcode::Rename,
+                ROOT_ID,
+                rename_from_root.as_bytes(),
+                b"",
+                b"new\0",
+            ),
+            (
+                Opcode::Rename,
+                OTHER,
+                rename_to_root.as_bytes(),
+                b"old\0",
+                b"",
+            ),
+            (Opcode::Rename2, OTHER, rename2.as_bytes(), b"old\0", b""),
+            (
+                Opcode::Link,
+                ROOT_ID,
+                LinkIn { oldnodeid: OTHER }.as_bytes(),
+                b"",
+                b"",
+            ),
+            (Opcode::Create, ROOT_ID, create.as_bytes(), b"", b""),
+            (Opcode::OpenAtomic, ROOT_ID, create.as_bytes(), b"", b""),
+        ];
+        for &(opcode, nodeid, args, before, after) in requests {
+            let send = |name: &[u8]| errno(opcode, nodeid, args, &[before, name, after].concat());
+            for name in [&b"file\0"[..], b"..file\0", b"...\0", b"a\\b\0", b".\0"] {
+                assert_eq!(send(name), libc::ENOSYS, "{opcode:?} {name:?}");
+            }
+            for name in [
+                &b"..\0"[..],
+                b"../x\0",
+                b"a/../../x\0",
+                b"/etc/passwd\0",
+                b"a/\0",
+            ] {
+                assert_eq!(send(name), libc::EINVAL, "{opcode:?} {name:?}");
+            }
+        }
+
+        // The parent of a directory below the root is still in the shared directory.
+        assert_eq!(errno(Opcode::Lookup, OTHER, &[], b"..\0"), libc::ENOSYS);
+        assert_eq!(errno(Opcode::Lookup, OTHER, &[], b"../..\0"), libc::EINVAL);
     }
 }

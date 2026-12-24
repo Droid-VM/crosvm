@@ -1070,6 +1070,11 @@ impl PassthroughFs {
     }
 
     fn do_lookup(&self, parent: &InodeData, name: &CStr) -> io::Result<Entry> {
+        // Nothing but this server keeps the guest inside a root that is not the process's own.
+        if self.root_dir != "/" && name.to_bytes() == b".." {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+
         #[cfg_attr(not(feature = "fs_permission_translation"), allow(unused_mut))]
         let mut st = statat(parent, name)?;
 
@@ -1216,7 +1221,7 @@ impl PassthroughFs {
                 libc::openat64(
                     parent_data.as_raw_descriptor(),
                     name.as_ptr(),
-                    (open_flags | libc::O_CLOEXEC) & !(libc::O_NOFOLLOW | libc::O_DIRECT),
+                    (open_flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) & !libc::O_DIRECT,
                 )
             }
         )?;
@@ -2089,6 +2094,11 @@ fn forget_one(
     inode: Inode,
     count: u64,
 ) -> bool {
+    // The root stays for as long as the file system does. Without this a guest could have it dropped
+    // and found again under another number, where `..` is not recognised as leaving the root.
+    if inode == ROOT_ID {
+        return false;
+    }
     if let Some(data) = inodes.get(&inode) {
         // Acquiring the write lock on the inode map prevents new lookups from incrementing the
         // refcount but there is the possibility that a previous lookup already acquired a
@@ -4919,5 +4929,48 @@ mod tests {
     #[test]
     fn test_atomic_open_create_o_append_writeback() {
         atomic_open_create_o_append(true);
+    }
+
+    #[test]
+    fn dot_dot_does_not_leave_the_root() {
+        // Since PassthroughFs may executes process-wide operations such as `fchdir`, acquire
+        // `NamedLock` before starting each unit test creating a `PassthroughFs` instance.
+        let lock = NamedLock::create(UNITTEST_LOCK_NAME).expect("create named lock");
+        let _guard = lock.lock().expect("acquire named lock");
+
+        let temp_dir = TempDir::new().unwrap();
+        create_test_data(&temp_dir, &["dir/sub"], &[]);
+        let ctx = get_context();
+
+        // The process's own root, as after a pivot_root: `..` stops there by itself, and the root
+        // stays known by its number whatever the client forgets.
+        let fs = PassthroughFs::new("tag", Default::default()).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let sub = lookup(&fs, &temp_dir.path().join("dir/sub")).unwrap();
+        fs.lookup(ctx, sub, c"..").expect("parent of a directory");
+        fs.forget(ctx, ROOT_ID, u64::MAX);
+        fs.batch_forget(ctx, vec![(ROOT_ID, u64::MAX)]);
+        let top = temp_dir.path().iter().nth(1).unwrap().to_str().unwrap();
+        let top = CString::new(top).unwrap();
+        let top = fs.lookup(ctx, ROOT_ID, &top).unwrap().inode;
+        assert_eq!(fs.lookup(ctx, top, c"..").unwrap().inode, ROOT_ID);
+
+        // Any other directory.
+        #[cfg(feature = "fs_runtime_ugid_map")]
+        {
+            let mut fs = PassthroughFs::new("tag", Default::default()).unwrap();
+            fs.set_root_dir(temp_dir.path().join("dir").to_str().unwrap().to_string())
+                .unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            let sub = lookup(&fs, Path::new("sub")).unwrap();
+            for inode in [ROOT_ID, sub] {
+                let err = fs.lookup(ctx, inode, c"..").unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+                let err = fs
+                    .atomic_open(ctx, inode, c"..", 0, libc::O_RDONLY as u32, 0, None)
+                    .unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+            }
+        }
     }
 }
