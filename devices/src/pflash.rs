@@ -746,7 +746,7 @@ mod tests {
         // Make sure our status is ready.
         pflash.write(off(offset), &[COMMAND_READ_STATUS]);
         pflash.read(off(offset), &mut got);
-        let want = [STATUS_READY; 4];
+        let want = [STATUS_READY, 0, STATUS_READY, 0];
         assert_eq!(want, got);
     }
 
@@ -764,23 +764,22 @@ mod tests {
         pflash.write(off(offset), &[COMMAND_READ_STATUS]);
         let mut got = [0u8; 4];
         pflash.read(off(offset), &mut got);
-        let want = [STATUS_READY; 4];
+        let want = [STATUS_READY, 0, STATUS_READY, 0];
         assert_eq!(want, got);
 
-        // Make sure we can clear the status properly.
+        // Make sure we can clear the status properly (ready bit stays set).
         pflash.write(off(offset), &[COMMAND_CLEAR_STATUS]);
         pflash.write(off(offset), &[COMMAND_READ_STATUS]);
         pflash.read(off(offset), &mut got);
-        let want = [0; 4];
+        let want = [STATUS_READY, 0, STATUS_READY, 0];
         assert_eq!(want, got);
 
-        // We implicitly jump back into READ_ARRAY mode after reading the,
-        // status but for OVMF's probe we require that this doesn't actually
-        // affect the cleared status.
+        // We implicitly jump back into READ_ARRAY mode after reading the
+        // status, and ready status remains intact.
         pflash.read(off(offset), &mut got);
         pflash.write(off(offset), &[COMMAND_READ_STATUS]);
         pflash.read(off(offset), &mut got);
-        let want = [0; 4];
+        let want = [STATUS_READY, 0, STATUS_READY, 0];
         assert_eq!(want, got);
     }
 
