@@ -268,6 +268,14 @@ const AARCH64_PCI_MEM_BASE_DEFAULT: u64 = 0x2000000;
 const AARCH64_PCI_MEM_SIZE_DEFAULT: u64 = 0x2000000;
 // Keep pflash below the legacy Gunyah VMMIO limit and outside the default PCI aperture.
 const AARCH64_PFLASH_BASE: u64 = AARCH64_PCI_MEM_BASE_DEFAULT + AARCH64_PCI_MEM_SIZE_DEFAULT;
+/// The PCI memory window on GenieZone, unless `--pci mem=` names another.
+///
+/// GenieZone forwards guest accesses to unbacked addresses only below the start of RAM; above it
+/// they end the vCPU with an internal error. So there is no window above 4 GiB, and 64-bit BARs
+/// share this one. It starts above the fixed framebuffer (AARCH64_SIMPLEFB_FIXED_ADDR, with room
+/// for 8K) and ends below the protected VM firmware (AARCH64_PROTECTED_VM_FW_START).
+pub const AARCH64_GENIEZONE_PCI_MEM_BASE: u64 = 0x5a000000;
+pub const AARCH64_GENIEZONE_PCI_MEM_SIZE: u64 = 0x25000000;
 // Virtio devices start at SPI interrupt number 4
 const AARCH64_IRQ_BASE: u32 = 4;
 
@@ -1235,6 +1243,11 @@ impl arch::LinuxArch for AArch64 {
                 base, window_top, window_top - base, plat_mmio_base
             );
             (base, window_top - base)
+        } else if matches!(vm.hypervisor_kind(), HypervisorKind::Geniezone) {
+            // No high window, see AARCH64_GENIEZONE_PCI_MEM_BASE. The allocator falls back to the
+            // low one, and the FDT describes a single 32-bit window: EDK2 refuses a 64-bit one
+            // that starts below 4 GiB.
+            (0, 0)
         } else {
             // Place the 64-bit PCI MMIO window above 4GiB so firmware does not see a
             // single aperture that straddles the 32-bit boundary.
@@ -3003,6 +3016,34 @@ mod tests {
 
         // X0: fdt_offset
         assert_eq!(vcpu_init.regs.get(&VcpuRegAArch64::X(0)), Some(&0x1234));
+    }
+
+    /// The GenieZone PCI window clashes with nothing fixed below RAM, and a 256 MiB BAR, the
+    /// largest the launcher allows, still finds a place after the small ones.
+    #[test]
+    fn geniezone_pci_window() {
+        const BAR: u64 = 256 << 20;
+        let window = AddressRange::from_start_and_size(
+            AARCH64_GENIEZONE_PCI_MEM_BASE,
+            AARCH64_GENIEZONE_PCI_MEM_SIZE,
+        )
+        .unwrap();
+        let framebuffer_8k =
+            AddressRange::from_start_and_size(AARCH64_SIMPLEFB_FIXED_ADDR, 7680 * 4320 * 4)
+                .unwrap();
+        assert!(!window.overlaps(framebuffer_8k));
+        assert!(window.end < AARCH64_PROTECTED_VM_FW_START);
+
+        let mut allocator = AddressAllocator::new(window, Some(0x1000), None).unwrap();
+        let small = allocator
+            .allocate_with_align(1 << 20, resources::Alloc::Anon(0), "small".to_string(), 1 << 20)
+            .unwrap();
+        assert_eq!(small, window.start);
+        let bar = allocator
+            .allocate_with_align(BAR, resources::Alloc::Anon(1), "bar".to_string(), BAR)
+            .unwrap();
+        assert_eq!(bar % BAR, 0);
+        assert!(bar + BAR - 1 <= window.end);
     }
 
     #[test]
