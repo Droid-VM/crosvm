@@ -1495,6 +1495,75 @@ pub struct GeniezoneVcpu {
     run_mmap: Arc<MemoryMapping>,
 }
 
+/// The MMIO exit in a vCPU's run structure.
+type MmioExit = gzvm_vcpu_run__bindgen_ty_1__bindgen_ty_1;
+
+/// Whether an interrupted GZVM_RUN that found `before` in the run structure left a new MMIO exit
+/// there, rather than the one we have already handled.
+///
+/// A read that repeats the previous read, down to what the buffer holds, is taken for the old one
+/// and gets the previous answer. A write that a kernel ioeventfd has already taken is handled again,
+/// which for a doorbell is one kick too many. Both are harmless; losing a write is not.
+fn is_new_mmio(before: Option<MmioExit>, after: Option<MmioExit>) -> bool {
+    let key = |m: MmioExit| (m.phys_addr, m.data, m.size, m.reg_nr, m.is_write);
+    match (before, after) {
+        (_, None) => false,
+        (None, Some(after)) => (1..=after.data.len() as u64).contains(&after.size),
+        (Some(before), Some(after)) => {
+            (1..=after.data.len() as u64).contains(&after.size) && key(before) != key(after)
+        }
+    }
+}
+
+impl GeniezoneVcpu {
+    /// The MMIO exit in the run structure, if that is what it holds.
+    #[allow(clippy::cast_ptr_alignment)]
+    fn last_mmio(&self) -> Option<MmioExit> {
+        let run = self.run_mmap.as_ptr() as *const gzvm_vcpu_run;
+        // SAFETY:
+        // Safe because we mapped enough memory to hold the gzvm_vcpu_run struct, page aligned, and
+        // `exit_reason` says which union field is valid. Only this thread and its GZVM_RUN write
+        // these fields.
+        unsafe {
+            ((*run).exit_reason == GZVM_EXIT_MMIO).then(|| (*run).__bindgen_anon_1.mmio)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mmio(phys_addr: u64, value: u8, is_write: u8) -> Option<MmioExit> {
+        Some(MmioExit {
+            phys_addr,
+            data: [value, 0, 0, 0, 0, 0, 0, 0],
+            size: 1,
+            reg_nr: 3,
+            is_write,
+        })
+    }
+
+    #[test]
+    fn interrupted_run_finds_new_mmio() {
+        // Nothing new: the run was refused, or interrupted by something else.
+        assert!(!is_new_mmio(None, None));
+        assert!(!is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3ff, 1, 1)));
+        assert!(!is_new_mmio(mmio(0x3ff, 1, 1), None));
+        // The first access, another address, another value, a read after a write.
+        assert!(is_new_mmio(None, mmio(0x3ff, 1, 1)));
+        assert!(is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3f8, 1, 1)));
+        assert!(is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3ff, 2, 1)));
+        assert!(is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3ff, 1, 0)));
+        // The same write again, after handle_mmio has inverted the handled one.
+        assert!(is_new_mmio(mmio(0x3ff, !1, 1), mmio(0x3ff, 1, 1)));
+        // A size that does not fit the buffer is not an access.
+        let mut bad = mmio(0x3ff, 1, 1).unwrap();
+        bad.size = 9;
+        assert!(!is_new_mmio(None, Some(bad)));
+    }
+}
+
 impl Vcpu for GeniezoneVcpu {
     fn try_clone(&self) -> Result<Self> {
         let vm = self.vm.try_clone()?;
@@ -1544,11 +1613,19 @@ impl Vcpu for GeniezoneVcpu {
     // The pointer is page aligned so casting to a different type is well defined, hence the clippy
     // allow attribute.
     fn run(&mut self) -> Result<VcpuExit> {
+        let before = self.last_mmio();
         // SAFETY:
         // Safe because we know that our file is a VCPU fd and we verify the return result.
         let ret = unsafe { ioctl_with_val(self, GZVM_RUN, self.run_mmap.as_ptr() as u64) };
         if ret != 0 {
-            return errno_result();
+            let err = Error::last();
+            // GZVM copies the exit to us before it looks for a pending signal, so EINTR can come
+            // with an MMIO exit that nobody has handled. Entering the guest again would lose a
+            // write and answer a read with what the buffer held before.
+            if err.errno() == libc::EINTR && is_new_mmio(before, self.last_mmio()) {
+                return Ok(VcpuExit::Mmio);
+            }
+            return Err(err);
         }
 
         // SAFETY:
@@ -1620,10 +1697,14 @@ impl Vcpu for GeniezoneVcpu {
         let data = &mut mmio.data[..mmio.size as usize];
 
         if mmio.is_write != 0 {
-            handle_fn(IoParams {
+            let result = handle_fn(IoParams {
                 address,
                 operation: IoOperation::Write(data),
-            })
+            });
+            // Nobody reads the data of a write that has been handled. Change it, so that `run` can
+            // tell the guest writing the same value again from this exit, still in the buffer.
+            data.iter_mut().for_each(|byte| *byte = !*byte);
+            result
         } else {
             handle_fn(IoParams {
                 address,
