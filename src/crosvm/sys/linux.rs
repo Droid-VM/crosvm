@@ -635,6 +635,7 @@ fn create_virtio_devices(
             let gpu_dev = create_gpu_device(
                 cfg,
                 vm.get_memory(),
+                matches!(vm.hypervisor_kind(), hypervisor::HypervisorKind::Gunyah),
                 vm_evt_wrtube,
                 gpu_control_device_tube,
                 resource_bridges,
@@ -2229,6 +2230,7 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
             .checked_mul(1024 * 1024)
             .ok_or_else(|| anyhow!("requested memory size too large"))?,
         swiotlb,
+        tpm2_state_path: cfg.tpm2_state_path.clone(),
         fw_cfg_enable,
         bootorder_fw_cfg_blob: Vec::new(),
         vcpu_count: cfg.vcpu_count.unwrap_or(1),
@@ -2280,6 +2282,17 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         no_rtc: cfg.no_rtc,
         smbios: cfg.smbios.clone(),
         simplefb: cfg.simplefb.as_ref().map(|s| arch::SimplefbParams {
+            gpu_boot_in_bar: {
+                #[cfg(feature = "gpu")]
+                {
+                    s.gpu_boot_display && !cfg.virtio_mmio_gpu
+                        && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping)
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    false
+                }
+            },
             width: s.width,
             height: s.height,
             format: s.format.clone(),
@@ -2289,6 +2302,16 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         #[cfg(target_arch = "x86_64")]
         force_s2idle: cfg.force_s2idle,
         pvm_fw: pvm_fw_image,
+        pci_boot_framebuffer: {
+            #[cfg(feature = "gpu")]
+            {
+                cfg.gpu_parameters.is_some() && !cfg.virtio_mmio_gpu
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                false
+            }
+        },
         pci_config: cfg.pci_config,
         dynamic_power_coefficient: cfg.dynamic_power_coefficient.clone(),
         boot_cpu: cfg.boot_cpu,
@@ -2447,12 +2470,58 @@ fn create_guest_memory(
     Ok(guest_mem)
 }
 
+/// MBI SPIs GenieZone gets when the caller did not pass `--mbi-spis`.
+///
+/// DroidVM's daemon only passed `--mbi-spis 64` for Gunyah, so GenieZone VMs had no MSI/MSI-X
+/// at all: every PCI device fell back to a shared INTx line, and Windows firmware could not
+/// build a MADT GIC MSI Frame. GenieZone's GIC is a GICv3 without an ITS, so message interrupts
+/// have to go through the MBI doorbell; default it on. The range is SPIs 32..95 (INTID 64..127,
+/// inside the 96 SPIs a GICD_TYPER.ITLinesNumber of 3 covers), matching the GICv2m frame the
+/// AArch64 FDT advertises.
 #[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
-fn run_gz(device_path: Option<&Path>, cfg: Config, components: VmComponents) -> Result<ExitState> {
+const GENIEZONE_DEFAULT_MBI_SPIS: u32 = 64;
+
+#[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
+fn run_gz(
+    device_path: Option<&Path>,
+    cfg: Config,
+    mut components: VmComponents,
+) -> Result<ExitState> {
     use devices::GeniezoneKernelIrqChip;
     use hypervisor::geniezone::Geniezone;
     use hypervisor::geniezone::GeniezoneVcpu;
     use hypervisor::geniezone::GeniezoneVm;
+
+    // GenieZone needs MSI/MSI-X and the DroidVM daemon does not pass --mbi-spis for it (see
+    // GENIEZONE_DEFAULT_MBI_SPIS). Do this before arch_memory_layout / VM creation so the FDT,
+    // the MbiFrame and the reserved SPIs all agree. An explicit non-zero --mbi-spis is respected.
+    if components.mbi_spis == 0 {
+        components.mbi_spis = GENIEZONE_DEFAULT_MBI_SPIS;
+        base::info!(
+            "GenieZone: no --mbi-spis given, enabling default MBI with {} SPIs",
+            components.mbi_spis
+        );
+    }
+
+    // qemu-gzvm withdrew VIRTIO_RING_F_EVENT_IDX under GZVM because the index-based kick /
+    // notification handshakes are not reliable across GZ's stage-2 (see qemu commit a77e3a93f;
+    // multi-vCPU guests hang). `base_features` is process-global, so turn it off before any
+    // virtio device is constructed. CROSVM_GZVM_EVENT_IDX=1 re-enables it for debugging.
+    match std::env::var("CROSVM_GZVM_EVENT_IDX").as_deref() {
+        Ok("1") | Ok("on") => {
+            base::warn!(
+                "GenieZone: offering VIRTIO_RING_F_EVENT_IDX (CROSVM_GZVM_EVENT_IDX); \
+                 multi-vCPU guests may hang"
+            );
+        }
+        _ => {
+            devices::virtio::set_event_idx_enabled(false);
+            base::info!(
+                "GenieZone: disabling VIRTIO_RING_F_EVENT_IDX for virtio devices \
+                 (CROSVM_GZVM_EVENT_IDX=1 overrides)"
+            );
+        }
+    }
 
     let device_path = device_path.unwrap_or(Path::new(GENIEZONE_PATH));
     let gzvm = Geniezone::new_with_path(device_path)
@@ -4562,6 +4631,16 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     let simplefb_display_thread = (|| -> Option<simplefb_display::SimplefbDisplayThread> {
         let sfb_cfg = cfg.simplefb.as_ref()?;
+        // With `gpu-boot-display` the firmware framebuffer is presented through the GPU's own
+        // scanout (the boot framebuffer in devices/src/virtio/gpu), which retires the picture for
+        // good once the guest's GPU attaches a scanout resource. This bridge presents the same
+        // memory on a surface of its own at a fixed rate and has no such retirement: running both
+        // puts the firmware picture back over the guest's screen the moment the guest stops
+        // presenting (a desktop that went idle), which reads as the VM falling back to firmware.
+        if sfb_cfg.gpu_boot_display {
+            info!("simplefb: gpu-boot-display presents the firmware frame through the GPU scanout; bridge skipped");
+            return None;
+        }
         let guest_mem = linux.vm.get_memory().clone();
         let bpp = arch::simplefb_bpp(sfb_cfg.format.as_str());
         // Padded to the alignment the GPU transport needs (see `arch::simplefb_stride`). Taken from
@@ -5194,6 +5273,29 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
                             && siginfo.ssi_signo == libc::SIGCHLD as u32
                             && siginfo.ssi_code == libc::CLD_EXITED
                         {
+                            continue;
+                        }
+
+                        // Unprivileged vhost-user helpers (`snd helper`, `media helper`) are
+                        // non-fatal: `VhostUserFrontend` unwinds its worker cleanly on disconnect,
+                        // so a helper crash or Android LMK SIGKILL must degrade that device rather
+                        // than terminating the whole VM.
+                        let is_non_fatal_helper = matches!(
+                            linux.pid_debug_label_map.get(&pid).map(String::as_str),
+                            Some("snd helper" | "media helper")
+                        );
+                        if is_non_fatal_helper && worker_process_pids.remove(&(pid as Pid)) {
+                            if siginfo.ssi_code == libc::CLD_EXITED && siginfo.ssi_status == 0 {
+                                info!("child {} exited successfully", pid_label);
+                            } else {
+                                warn!(
+                                    "non-fatal child {} exited: signo {}, status {}, code {}; keeping VM alive",
+                                    pid_label,
+                                    siginfo.ssi_signo,
+                                    siginfo.ssi_status,
+                                    siginfo.ssi_code
+                                );
+                            }
                             continue;
                         }
 

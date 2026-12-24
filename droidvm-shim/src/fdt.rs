@@ -225,6 +225,13 @@ impl<'a> Fdt<'a> {
         }
         Ok(())
     }
+    pub fn publish_boot_framebuffer(&mut self, base: u64) -> Result<(), Error> {
+        let (at, len) = self.find_prop(Match::Compatible("simple-framebuffer"), "droidvm,pci-framebuffer")?;
+        if len != 8 {
+            return Err(Error::Truncated);
+        }
+        put_be64(&mut self.blob[at..at + len], base)
+    }
 }
 
 #[cfg(test)]

@@ -1762,7 +1762,8 @@ pub struct RunCommand {
     #[argh(option, from_str_fn(parse_mmio_address_range))]
     #[serde(skip)] // TODO(b/255223604)
     #[merge(strategy = overwrite_option)]
-    /// MMIO address ranges
+    /// comma-separated START-END MMIO address ranges; the low and high MMIO
+    /// allocators are intersected with these ranges
     pub mmio_address_range: Option<Vec<AddressRange>>,
 
     #[argh(option, arg_name = "PATH")]
@@ -2626,6 +2627,12 @@ pub struct RunCommand {
     /// vCPU threads
     pub task_profiles: Vec<String>,
 
+    #[argh(option, arg_name = "PATH")]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// enable the TPM 2.0 CRB MMIO / StartMethod=8 device and persist NVRAM state at PATH
+    pub tpm2_state_path: Option<PathBuf>,
+
     #[argh(
         option,
         arg_name = "[path=]PATH[,width=WIDTH][,height=HEIGHT][,name=NAME]",
@@ -2681,6 +2688,13 @@ pub struct RunCommand {
     /// VNC servers inject are muxed into it, on one port. For a guest without virtio-input
     /// drivers; the other --input devices stay virtio
     pub usb_input: Option<bool>,
+    #[cfg(all(target_os = "android", feature = "usb"))]
+    #[argh(option, arg_name = "ID")]
+    #[serde(default)]
+    #[merge(strategy = append)]
+    /// add an emulated USB (UVC) camera streaming this host camera id; repeat
+    /// once per camera, in the order the guest should see them.
+    pub uvc_camera: Vec<String>,
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[cfg(all(unix, feature = "media"))]
@@ -3345,6 +3359,8 @@ impl TryFrom<RunCommand> for super::config::Config {
             cfg.no_pmu = cmd.no_pmu.unwrap_or_default();
             cfg.swiotlb = cmd.swiotlb;
         }
+
+        cfg.tpm2_state_path = cmd.tpm2_state_path;
 
         cfg.hugepages = cmd.hugepages.unwrap_or_default();
         // The new `--prepare-lend-mthp-mode` selects the LEND strategy. The old
@@ -4173,6 +4189,7 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.host_cpu_topology = cmd.host_cpu_topology.unwrap_or_default();
 
         cfg.pci_config = cmd.pci.unwrap_or_default();
+        cfg.mmio_address_ranges = cmd.mmio_address_range.unwrap_or_default();
 
         cfg.smbios = cmd.smbios.unwrap_or_default();
 
@@ -4261,6 +4278,12 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.stub_pci_devices = cmd.stub_pci_device;
 
         cfg.fdt_position = cmd.fdt_position;
+
+        #[cfg(all(target_os = "android", feature = "usb"))]
+        {
+            // Opt-in emulated USB (UVC) cameras requested via `--uvc-camera`.
+            devices::usb::backend::device_provider::set_uvc_cameras(cmd.uvc_camera);
+        }
 
         #[cfg(any(target_os = "android", target_os = "linux"))]
         #[cfg(all(unix, feature = "media"))]
@@ -4388,6 +4411,23 @@ mod tests {
                 String::from("fourthparam"),
             ]
         );
+    }
+
+    #[test]
+    fn mmio_address_range_forwarded_to_config() {
+        let cmd = RunCommand {
+            kernel: Some("/path/to/kernel".into()),
+            mmio_address_range: Some(vec![AddressRange::from_start_and_end(
+                0x1000_0000,
+                0x2fff_ffff,
+            )]),
+            ..Default::default()
+        };
+
+        let cfg = super::super::config::Config::try_from(cmd).unwrap();
+        assert_eq!(cfg.mmio_address_ranges.len(), 1);
+        assert_eq!(cfg.mmio_address_ranges[0].start, 0x1000_0000);
+        assert_eq!(cfg.mmio_address_ranges[0].end, 0x2fff_ffff);
     }
 
     #[test]

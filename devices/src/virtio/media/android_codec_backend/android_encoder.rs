@@ -223,9 +223,9 @@ fn capture_floor(slots: u32) -> u32 {
 const DEFAULT_BITRATE: i32 = 2_000_000;
 /// `V4L2_CID_MPEG_VIDEO_GOP_SIZE`'s range: MediaCodec takes the keyframe interval in seconds
 /// (`KEY_I_FRAME_INTERVAL`, converted with the frame rate at `configure`; 0 = every frame a
-/// keyframe), so the range is a driver's choice -- venus's `0..65535`, default 30 (one keyframe
-/// per second at the default 30 fps).
-const GOP_RANGE: ControlRange = ControlRange::new(0, 65_535, 30);
+/// keyframe). RDP requests a day at 30 fps (2,592,000 frames). Keep the frame count within
+/// the consecutive integers exactly representable by MediaCodec's float interval conversion.
+const GOP_RANGE: ControlRange = ControlRange::new(0, 1 << 24, 30);
 /// The quantiser range an 8-bit H.264 / HEVC codec accepts; offered only when the codec reports
 /// `FEATURE_QpBounds`, and passed to it only when the guest narrows it.
 const QP_RANGE: QpRange = QpRange { min: 0, max: 51 };
@@ -816,7 +816,12 @@ fn describe(info: &CodecInfo, fourcc: PixelFormat, mime: &str) -> (CodedFormat, 
             profiles.insert(0, preferred);
         }
     }
-    let qp = has_feature(info, FEATURE_QP_BOUNDS).then_some(QP_RANGE);
+    // Some vendor images omit qp-bounds even though their per-picture-type
+    // MediaFormat keys work. Allow the launcher to name codecs whose output
+    // bitstreams it has verified on this host.
+    let verified_qp_bounds = std::env::var("CROSVM_MEDIA_QP_BOUNDS_CODECS")
+        .is_ok_and(|names| names.split(',').any(|name| name.trim() == info.name));
+    let qp = (has_feature(info, FEATURE_QP_BOUNDS) || verified_qp_bounds).then_some(QP_RANGE);
 
     let format = CodedFormat {
         fourcc,
@@ -1849,10 +1854,14 @@ impl VideoEncoderBackendSession for MediaCodecEncoderSession {
         if chosen.qp_bounds {
             if let Some((lo, hi)) = config.qp {
                 if lo > QP_RANGE.min {
-                    format.set_i32(keys::VIDEO_QP_MIN, lo);
+                    for key in keys::VIDEO_QP_MIN_BY_TYPE {
+                        format.set_i32(key, lo);
+                    }
                 }
                 if hi < QP_RANGE.max {
-                    format.set_i32(keys::VIDEO_QP_MAX, hi);
+                    for key in keys::VIDEO_QP_MAX_BY_TYPE {
+                        format.set_i32(key, hi);
+                    }
                 }
             }
         }

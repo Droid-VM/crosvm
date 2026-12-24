@@ -103,13 +103,16 @@ fn uart_hex(mut v: u64) {
 /// shareability domain both CPUs are in, so one instruction fixes both directions: it pushes the
 /// host's dirty line out and drops its stale one.
 pub(crate) fn cache_flush(addr: u64, len: usize) {
-    const LINE: u64 = 64;
-    let mut p = addr & !(LINE - 1);
+    let ctr: u64;
+    // SAFETY: `CTR_EL0` is architectural on AArch64 and reports `DminLine` in bits `[19:16]`.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4u64 << ((ctr >> 16) & 0xf);
+    let mut p = addr & !(line - 1);
     let end = addr + len as u64;
     while p < end {
         // SAFETY: cache maintenance by VA on memory the guest owns; no side effect but coherency.
         unsafe { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack, preserves_flags)) };
-        p += LINE;
+        p += line;
     }
     // SAFETY: a barrier.
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
@@ -292,6 +295,17 @@ pub extern "C" fn shim_main(dtb: *mut u8) -> u64 {
                     die(0, "MEM_ACCEPT never got a reply")
                 }
                 Err(rm::Error::Send(e)) => die(e, "could not send MEM_ACCEPT to the resource manager"),
+            }
+        }
+        let fb = h.framebuffer;
+        if fb.size != 0 {
+            let accepted = rm.mem_accept(fb.handle, fb.base, fb.size).is_ok();
+            if accepted && tree.publish_boot_framebuffer(fb.base).is_ok() {
+                uart_str("SHIM: accepted GPU framebuffer at ");
+                uart_hex(fb.base);
+                uart_str("\r\n");
+            } else {
+                uart_str("SHIM: keeping RAM framebuffer\r\n");
             }
         }
         h.status = SHIM_STATUS_ACCEPTED;

@@ -55,6 +55,7 @@ pub const AARCH64_MAX_REG_COUNT: usize = 1024;
 
 pub const PSCI_0_2: PsciVersion = PsciVersion { major: 0, minor: 2 };
 pub const PSCI_1_0: PsciVersion = PsciVersion { major: 1, minor: 0 };
+pub const PSCI_1_1: PsciVersion = PsciVersion { major: 1, minor: 1 };
 
 /// AArch64 system register as used in MSR/MRS instructions.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
@@ -175,6 +176,15 @@ pub trait VmAArch64: Vm {
 
     /// Create a Vcpu with the specified Vcpu ID.
     fn create_vcpu(&self, id: usize) -> Result<Box<dyn VcpuAArch64>>;
+
+    /// Queue optional display memory for the pseudo-unprotected boot shim.
+    fn set_boot_framebuffer(
+        &self,
+        _address: GuestAddress,
+        _mapping: Box<dyn base::MappedRegion>,
+    ) -> Result<()> {
+        Err(Error::new(libc::ENOSYS))
+    }
 
     /// Create DT configuration node for the hypervisor.
     /// `fdt` - Fdt initialized at the root node.

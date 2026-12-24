@@ -95,6 +95,7 @@ pub fn get_gpu_cache_info<'a>(
 pub fn create_gpu_device(
     cfg: &Config,
     guest_memory: &vm_memory::GuestMemory,
+    gunyah: bool,
     exit_evt_wrtube: &SendTube,
     gpu_control_tube: Tube,
     resource_bridges: Vec<Tube>,
@@ -216,29 +217,39 @@ pub fn create_gpu_device(
         virtio::DisplayBackend::Stub,
     ];
 
-    // This device provides one screen, `gpu-0`, so it takes the one exporter bound to that screen
-    // and nothing else. An exporter bound to `simplefb` belongs to the simplefb device's screen,
-    // which presents on its own display and is no part of this.
+    // This device provides one screen, `gpu-0`, so it takes the exporters bound to that screen and
+    // nothing else. An exporter bound to `simplefb` belongs to the simplefb device's screen, which
+    // presents on its own display and is no part of this.
     //
-    // `display_backends` remains an ordered try-in-turn list, but the two entries that used to
-    // race for the front of it can no longer both be here: config rejects two exporters on one
-    // screen, so at most one of the two inserts below runs. The list is a fallback chain again
-    // (Wayland/X/Stub), not a silent winner-takes-all -- which is what it was when
-    // `insert(0, Android)` followed by `insert(0, VncTcp)` put VNC in front and left
-    // `AServiceManager_addService` uncalled, so the app's native display waited on a binder that
-    // was never registered.
+    // A screen has at most one presenter (the app's Surface) and at most one network viewer (VNC
+    // or WebRTC); config rejects anything more. The presenter goes to the front of the
+    // try-in-turn chain (Wayland/X/Stub stay fallbacks behind it). The viewer goes in front only
+    // when there is no presenter; beside one it becomes a tap, fed the same frames and never
+    // pacing the guest. Both used to be inserted at the front, and `insert(0, VncTcp)` after
+    // `insert(0, Android)` put VNC first and left `AServiceManager_addService` uncalled, so the
+    // app's native display waited on a binder that was never registered.
     //
-    // The exporter also carries this binding's transport ceiling, collected alongside the backend
-    // it belongs to. At most one of the two arms below runs (config rejects two exporters on one
-    // screen), so there is exactly one answer here, and no binding at all means the default: take
-    // whatever gets negotiated.
+    // `transport_cap` is the ceiling of whichever binding ends up as this display; a tap carries
+    // its own. No binding at all means the default: take whatever gets negotiated.
     #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     let mut transport_cap = crate::crosvm::config::TransportCap::Auto;
+
+    // The network viewer of this screen, if it has one. Where it goes depends on whether the
+    // screen also has a presenter: beside one it is a tap, fed the frames the presenter is given;
+    // alone it is the display itself, as it always was.
+    #[cfg(feature = "vnc")]
+    let mut viewer: Option<(virtio::DisplayBackend, crate::crosvm::config::TransportCap)> = None;
+    #[cfg(feature = "vnc")]
+    let mut has_presenter = false;
 
     #[cfg(feature = "android_display")]
     if let Some(service) = cfg.android_display_service_for(DisplayScreen::Gpu0) {
         display_backends.insert(0, virtio::DisplayBackend::Android(service.name.clone()));
         transport_cap = service.transport_cap;
+        #[cfg(feature = "vnc")]
+        {
+            has_presenter = true;
+        }
     }
 
     // Taken by whichever of the VNC and WebRTC arms runs; config lets at most one of them.
@@ -254,8 +265,7 @@ pub fn create_gpu_device(
             .display_input_width
             .zip(cfg.display_input_height)
             .unwrap_or((1280, 720));
-        display_backends.insert(
-            0,
+        viewer = Some((
             virtio::DisplayBackend::VncTcp {
                 addr,
                 width: w,
@@ -272,8 +282,8 @@ pub fn create_gpu_device(
                     vnc_input.take().unwrap_or_default(),
                 )),
             },
-        );
-        transport_cap = vnc_cfg.transport_cap;
+            vnc_cfg.transport_cap,
+        ));
     }
 
     #[cfg(feature = "webrtc")]
@@ -282,8 +292,7 @@ pub fn create_gpu_device(
             .display_input_width
             .zip(cfg.display_input_height)
             .unwrap_or((1280, 720));
-        display_backends.insert(
-            0,
+        viewer = Some((
             virtio::DisplayBackend::WebRtc {
                 addr: rtc_cfg.addr(),
                 width: w,
@@ -300,8 +309,24 @@ pub fn create_gpu_device(
                     .unwrap_or(0),
                 input: std::sync::Arc::new(sync::Mutex::new(vnc_input.take().unwrap_or_default())),
             },
-        );
-        transport_cap = rtc_cfg.transport_cap;
+            rtc_cfg.transport_cap,
+        ));
+    }
+
+    // Config admits at most one presenter and one viewer per screen, so this is the whole story.
+    #[cfg(feature = "vnc")]
+    let mut display_taps: Vec<virtio::DisplayTapBackend> = Vec::new();
+    #[cfg(feature = "vnc")]
+    match viewer {
+        Some((backend, cap)) if has_presenter => display_taps.push(virtio::DisplayTapBackend {
+            backend,
+            capped: !cap.allows_gpu_copy(),
+        }),
+        Some((backend, cap)) => {
+            display_backends.insert(0, backend);
+            transport_cap = cap;
+        }
+        None => {}
     }
 
     #[cfg(feature = "kms_display")]
@@ -336,6 +361,28 @@ pub fn create_gpu_device(
         &cfg.wayland_socket_paths,
         cfg.gpu_cgroup_path.as_ref(),
     );
+    let gpu_has_exporter = !cfg.wayland_socket_paths.is_empty();
+    #[cfg(feature = "android_display")]
+    let gpu_has_exporter = gpu_has_exporter || cfg.android_display_service_for(DisplayScreen::Gpu0).is_some();
+    #[cfg(feature = "vnc")]
+    let gpu_has_exporter = gpu_has_exporter || cfg.vnc_server_for(DisplayScreen::Gpu0).is_some();
+    if let Some(fb) = cfg.simplefb.as_ref().filter(|fb| fb.gpu_boot_display) {
+        let region = guest_memory.regions()
+            .find(|region| region.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer)
+            .context("missing GPU boot framebuffer")?;
+        if gunyah && cfg.protection_type.shares_guest_ram()
+            && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping)
+        {
+            dev.reserve_boot_framebuffer_bar_tail(region.size);
+        }
+        if gpu_has_exporter {
+            dev.set_boot_framebuffer(
+                guest_memory.clone(), region.guest_addr, fb.width, fb.height,
+                arch::simplefb_stride(fb.width, &fb.format), region.size,
+            )?;
+        }
+    }
+
     // Device creation precedes Arch::build_vm, which exports the renderer's
     // arena environment. Read the already constructed VM layout directly;
     // inherited environment must never choose the GPA advertised to the guest.
@@ -351,13 +398,15 @@ pub fn create_gpu_device(
         base::info!("GPU-BOOT-POOL: config from VM layout gpa={:#x} size={:#x}", base, size);
     }
     base::info!(
-        "GPU-VRAM-BUDGET: {} MiB advertised to the guest KMD (--gpu vram-mb)",
-        gpu_params.vram_mb.unwrap_or(2048)
+        "GPU-VRAM-BUDGET: {} MiB advertised to the guest KMD (--gpu vram-mb / DROIDVM_VRAM_MB)",
+        virtio::Gpu::resolved_vram_mb(gpu_params.vram_mb)
     );
     #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     if !transport_cap.allows_gpu_copy() {
         dev.cap_transport_to_cpu();
     }
+    #[cfg(feature = "vnc")]
+    dev.set_display_taps(display_taps);
 
     let jail = if let Some(jail_config) = cfg.jail_config.as_ref() {
         let mut config = SandboxConfig::new(jail_config, "gpu_device");

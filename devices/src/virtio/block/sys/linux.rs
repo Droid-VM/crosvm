@@ -7,6 +7,7 @@ use std::cmp::min;
 
 use anyhow::Context;
 use base::unix::iov_max;
+use base::AsRawDescriptors;
 use cros_async::Executor;
 use disk::DiskFile;
 
@@ -16,8 +17,8 @@ use crate::virtio::BlockAsync;
 pub fn get_seg_max(queue_size: u16) -> u32 {
     let seg_max = min(max(iov_max(), 1), u32::MAX as usize) as u32;
 
-    // Since we do not currently support indirect descriptors, the maximum
-    // number of segments must be smaller than the queue size.
+    // A guest that does not negotiate indirect descriptors needs the whole chain in
+    // the ring, so the maximum number of segments must be smaller than the queue size.
     // In addition, the request header and status each consume a descriptor.
     min(seg_max, u32::from(queue_size) - 2)
 }
@@ -25,7 +26,7 @@ pub fn get_seg_max(queue_size: u16) -> u32 {
 impl DiskOption {
     /// Open the specified disk file.
     pub fn open(&self) -> anyhow::Result<Box<dyn DiskFile>> {
-        disk::open_disk_file(disk::DiskFileParams {
+        let disk = disk::open_disk_file(disk::DiskFileParams {
             path: self.path.clone(),
             is_read_only: self.read_only,
             is_sparse_file: self.sparse,
@@ -34,7 +35,13 @@ impl DiskOption {
             lock: self.lock,
             depth: 0,
         })
-        .context("open_disk_file failed")
+        .context("open_disk_file failed")?;
+        if self.direct && !self.direct_write {
+            for fd in disk.as_raw_descriptors() {
+                disk::buffer_direct_writes(fd);
+            }
+        }
+        Ok(disk)
     }
 }
 

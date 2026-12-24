@@ -39,7 +39,9 @@ impl<T: DiskFile + Send> AsyncDiskFileWrapper<T> {
     #[allow(dead_code)] // Only used if qcow or android-sparse features are enabled
     pub fn new(disk_file: T, _ex: &Executor) -> Self {
         Self {
-            blocking_pool: BlockingPool::new(1, Duration::from_secs(10)),
+            // Allow concurrent blocking disk I/O (e.g. parallel QcowFile pread across UFS queues)
+            // instead of serializing all virtio-blk requests onto a single thread.
+            blocking_pool: BlockingPool::new(8, Duration::from_secs(10)),
             inner: Arc::new(disk_file),
         }
     }

@@ -34,6 +34,7 @@ minigbm = ["rutabaga_gfx/minigbm"]
 x = ["gpu_display/x", "rutabaga_gfx/x"]
 virgl_renderer = ["gpu", "rutabaga_gfx/virgl_renderer"]
 vtpm = ["system_api", "protobuf", "dbus"]
+tpm2_crb = []
 gfxstream = ["gpu", "gpu_display/gfxstream", "rutabaga_gfx/gfxstream"]
 vnc = ["gpu", "gpu_display/vnc"]
 webrtc = ["vnc", "gpu_display/webrtc"]
@@ -138,6 +139,7 @@ default-features = false
 [dev-dependencies]
 bytes = "1.1.0"
 crc32fast = "1"
+disk = { path = "../disk", features = ["qcow"] }
 libtest-mimic = "0.6"
 named-lock = "0.3"
 tempfile = "3"

@@ -617,6 +617,15 @@ impl VirtioGpuScanout {
             Some(id) => id,
             _ => return Ok(OkNoData),
         };
+        // Nobody is watching any sink of this screen: skip the readback, the copy and the blit
+        // altogether. Safe only because a frame skipped here is not lost for good -- a consumer
+        // arriving wakes the display, and `VirtioGpu::process_display` then presents the scanout's
+        // current resource again (see `GpuDisplay::take_consumer_arrival`). Cursors are not gated:
+        // they are tiny, and their surface rides on the scanout's.
+        if matches!(self.scanout_type, SurfaceType::Scanout) && !display.borrow().has_consumer() {
+            note_flush_route("no consumer: frame skipped");
+            return Ok(OkNoData);
+        }
         strace!(
             "flush.enter res={} surface={} {}x{} scanout_data={:?} pool_iovecs={}",
             resource.resource_id,
@@ -1251,6 +1260,21 @@ impl VirtioGpuScanout {
     }
 }
 
+/// Linear boot framebuffer captured when UEFI resets virtio-gpu on ExitBootServices.
+/// Polled at ~12 Hz while the worker is parked in `Inactive` so Windows `bootgfx` /
+/// `BasicDisplay.sys` and other GOP framebuffer consumers remain visible until the
+/// guest OS GPU driver re-activates virtio-gpu.
+struct BootLinearFb {
+    width: u32,
+    height: u32,
+    stride: u32,
+    fourcc: u32,
+    iovecs: Vec<(GuestAddress, usize)>,
+    surface_id: Option<u32>,
+    staging: Vec<u8>,
+    last_hash: Option<u64>,
+}
+
 /// Handles functionality related to displays, input events and hypervisor memory management.
 pub struct VirtioGpu {
     display: Rc<RefCell<GpuDisplay>>,
@@ -1269,6 +1293,8 @@ pub struct VirtioGpu {
     /// Deliberately NOT snapshot'd: a fence outstanding across a snapshot degrades to the
     /// synchronous completion the pre-fence code always had.
     pending_flip_fence: Option<base::SafeDescriptor>,
+    boot_linear_fb: Option<BootLinearFb>,
+    boot_frame_retired: bool,
 }
 
 // Only the 2D mode is supported. Notes on `VirtioGpu` fields:
@@ -1408,6 +1434,8 @@ impl VirtioGpu {
             udmabuf_driver,
             deferred_snapshot_load: None,
             pending_flip_fence: None,
+            boot_linear_fb: None,
+            boot_frame_retired: false,
             snapshot_scratch_directory,
         })
     }
@@ -1553,7 +1581,48 @@ impl VirtioGpu {
             }
         }
 
+        let arrived = display.take_consumer_arrival();
+        drop(display);
+        if arrived {
+            self.represent_scanouts();
+        }
+
         ProcessDisplayResult::Success
+    }
+
+    /// Presents every scanout's current resource again, in full.
+    ///
+    /// For a consumer that has just arrived: frames are skipped while nobody watches, and a guest
+    /// that has gone idle will not flush again, so without this the viewer gets whatever the sink
+    /// last held. The resource a scanout is bound to is the guest's front buffer, which the guest
+    /// does not draw into while it is scanned out, so what this reads is what the guest is showing.
+    ///
+    /// A completion fence from this flip is dropped rather than parked: there is no RESOURCE_FLUSH
+    /// to defer, and parking it would hang it on whatever command the guest happens to send next.
+    fn represent_scanouts(&mut self) {
+        let ids: Vec<u32> = self
+            .scanouts
+            .iter()
+            .filter(|(_, s)| s.resource_id.is_some() && s.surface_id.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let Some(scanout) = self.scanouts.get_mut(&id) else {
+                continue;
+            };
+            let Some(resource_id) = scanout.resource_id else {
+                continue;
+            };
+            let Some(resource) = self.resources.get_mut(&resource_id.get()) else {
+                continue;
+            };
+            if let Err(e) = scanout.flush(&self.display, resource, &mut self.rutabaga) {
+                warn!("re-presenting scanout {} for an arriving consumer failed: {:?}", id, e);
+            }
+            if let Some(surface_id) = scanout.surface_id {
+                drop(self.display.borrow_mut().take_flip_completion_fence(surface_id));
+            }
+        }
     }
 
     /// Sets the given resource id as the source of scanout to the display.
@@ -1634,6 +1703,42 @@ impl VirtioGpu {
         r
     }
 
+    pub fn boot_surface_available(&self) -> bool {
+        !self.boot_frame_retired
+            && self
+                .scanouts
+                .get(&0)
+                .is_some_and(|scanout| scanout.resource_id.is_none())
+    }
+
+    pub fn present_boot_frame(&mut self, frame: &ScanoutFrame) -> Result<(), GpuDisplayError> {
+        let Some(scanout) = self.scanouts.get_mut(&0) else { return Ok(()) };
+        if scanout.resource_id.is_some() {
+            return Ok(());
+        }
+        if scanout.width != frame.width || scanout.height != frame.height {
+            scanout.release_surface(&self.display);
+            scanout.width = frame.width;
+            scanout.height = frame.height;
+        }
+        // Use the same backend surface as the normal GPU scanout. The guest owns
+        // it as soon as SET_SCANOUT attaches a resource, so the boot producer
+        // cannot overwrite a Windows frame.
+        if scanout.surface_id.is_none() {
+            let mut params = scanout.display_params.clone().unwrap_or_default();
+            params.mode = DisplayMode::Windowed(frame.width, frame.height);
+            scanout.surface_id = Some(self.display.borrow_mut().create_surface(
+                None, scanout.scanout_id, &params, SurfaceType::Scanout,
+            )?);
+        }
+        let id = scanout.surface_id.unwrap();
+        let mut display = self.display.borrow_mut();
+        if !display.next_buffer_in_use(id) {
+            display.present_frame(id, frame);
+        }
+        Ok(())
+    }
+
     /// If the resource is the scanout resource, flush it to the display.
     pub fn flush_resource(&mut self, resource_id: u32) -> VirtioGpuResult {
         if resource_id == 0 {
@@ -1691,6 +1796,40 @@ impl VirtioGpu {
     /// performed a zero-copy flip whose backend handed one back.
     pub fn take_pending_flip_fence(&mut self) -> Option<base::SafeDescriptor> {
         self.pending_flip_fence.take()
+    }
+
+    /// Returns whether the display sink currently has an attached consumer (e.g. an Android
+    /// SurfaceView, VNC client, or WebRTC viewer) and its monotonic consumer generation.
+    pub fn display_consumer_state(&self) -> (bool, u64) {
+        let display = self.display.borrow();
+        (display.has_consumer(), display.consumer_generation())
+    }
+
+    /// Re-presents every active scanout's current resource onto a newly attached display consumer
+    /// (such as when DroidVM reopens its display Activity after backgrounding) so an idle guest
+    /// desktop appears immediately instead of waiting for the next guest `RESOURCE_FLUSH`.
+    pub fn re_present_scanouts(&mut self) {
+        let active_ids: Vec<u32> = self
+            .scanouts
+            .values()
+            .filter_map(|scanout| scanout.resource_id.map(|id| id.get()))
+            .collect();
+        for resource_id in active_ids {
+            if let Err(e) = self.flush_resource(resource_id) {
+                base::debug!(
+                    "re_present_scanouts: flush res {} skipped: {:?}",
+                    resource_id,
+                    e
+                );
+            }
+            // Host-initiated re-present has no waiting guest virtio fence; discard any parked
+            // completion fence so it is not erroneously attached to a future guest command.
+            let _ = self.pending_flip_fence.take();
+        }
+        if let Some(cursor_id) = self.cursor_scanout.resource_id {
+            let _ = self.flush_resource(cursor_id.get());
+            let _ = self.pending_flip_fence.take();
+        }
     }
 
     /// Updates the cursor's memory to the given resource_id, and sets its position to the given
@@ -2592,6 +2731,12 @@ impl VirtioGpu {
             );
         }
         resource.scanout_data = scanout_data;
+        if matches!(scanout_type, SurfaceType::Scanout) {
+            if let Some(surface_id) = scanout.surface_id {
+                self.display.borrow_mut().set_scanout_rotation(
+                    surface_id, scanout_data.map_or(0, |data| data.rotation));
+            }
+        }
 
         let buffer_fourcc = scanout_data
             .map(|data| data.drm_format.into())
@@ -2613,6 +2758,7 @@ impl VirtioGpu {
             None => return Ok(OkNoData),
         };
         scanout.resource_id = Some(resource_id);
+        self.boot_frame_retired = true;
 
         Ok(OkNoData)
     }
@@ -2628,7 +2774,161 @@ impl VirtioGpu {
     /// the rutabaga render server alive so re-init is instant. Lets a guest that takes the device
     /// over from another one (UEFI firmware -> OS) recreate resource ids from scratch -- rutabaga
     /// rejects a duplicate resource id otherwise.
+    pub fn has_boot_linear_fb(&self) -> bool {
+        self.boot_linear_fb.is_some()
+    }
+
+    pub fn stop_boot_linear_fb(&mut self) {
+        if let Some(mut fb) = self.boot_linear_fb.take() {
+            if let Some(surface_id) = fb.surface_id.take() {
+                self.display.borrow_mut().release_surface(surface_id);
+            }
+        }
+    }
+
+    pub fn poll_boot_linear_fb(&mut self, mem: &GuestMemory) {
+        let fb = match self.boot_linear_fb.as_mut() {
+            Some(fb) => fb,
+            None => return,
+        };
+        if !self.display.borrow().has_consumer() {
+            return;
+        }
+        // Gunyah Protected safety (M3): when SharedFramebuffer / protected non-RAM pools
+        // are present alongside lent GuestMemoryRegion, ensure every iovec stays inside a
+        // non-lent region (never touch lent GuestMemoryRegion under protected Gunyah).
+        let has_shared_fb = mem
+            .regions()
+            .any(|r| r.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer);
+        if has_shared_fb {
+            let all_shared = fb.iovecs.iter().all(|&(addr, len)| {
+                let end = match addr.0.checked_add(len as u64) {
+                    Some(e) => e,
+                    None => return false,
+                };
+                mem.regions().any(|r| {
+                    r.options.purpose != vm_memory::MemoryRegionPurpose::GuestMemoryRegion
+                        && addr.0 >= r.guest_addr.0
+                        && end <= r.guest_addr.0.saturating_add(r.size as u64)
+                })
+            });
+            if !all_shared {
+                warn!("gpu boot linear fb: iovecs outside shared region under protected Gunyah; disabling poller");
+                self.stop_boot_linear_fb();
+                return;
+            }
+        }
+
+        let total = (fb.stride as usize).saturating_mul(fb.height as usize);
+        if total == 0 || total > 64 * 1024 * 1024 {
+            self.stop_boot_linear_fb();
+            return;
+        }
+        if fb.staging.len() != total {
+            fb.staging.resize(total, 0);
+        }
+        let mut off = 0usize;
+        for &(addr, len) in &fb.iovecs {
+            if off >= total {
+                break;
+            }
+            let take = len.min(total - off);
+            if mem
+                .read_exact_at_addr(&mut fb.staging[off..off + take], addr)
+                .is_err()
+            {
+                return;
+            }
+            off += take;
+        }
+        if off < total {
+            fb.staging[off..total].fill(0);
+        }
+
+        // Fast FNV-1a dirty check (step by 16 bytes for speed on 1080p+ frames).
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for chunk in fb.staging.chunks(16) {
+            let mut word = [0u8; 8];
+            let n = chunk.len().min(8);
+            word[..n].copy_from_slice(&chunk[..n]);
+            hash ^= u64::from_le_bytes(word);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        if fb.last_hash == Some(hash) && fb.surface_id.is_some() {
+            return;
+        }
+
+        let mut display = self.display.borrow_mut();
+        let surface_id = match fb.surface_id {
+            Some(id) => id,
+            None => {
+                let params = DisplayParameters::default_with_mode(DisplayMode::Windowed(
+                    fb.width, fb.height,
+                ));
+                match display.create_surface(None, Some(0), &params, SurfaceType::Scanout) {
+                    Ok(id) => {
+                        fb.surface_id = Some(id);
+                        id
+                    }
+                    Err(e) => {
+                        warn!("gpu boot linear fb: failed to create surface: {:?}", e);
+                        return;
+                    }
+                }
+            }
+        };
+        let frame = ScanoutFrame {
+            bytes: &fb.staging,
+            stride: fb.stride,
+            width: fb.width,
+            height: fb.height,
+            fourcc: fb.fourcc,
+            damage: Damage::Full,
+        };
+        let _ = display.present_frame(surface_id, &frame);
+        fb.last_hash = Some(hash);
+    }
+
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        // Only a new VM may replay a retired firmware frame. A driver reset can
+        // leave a live linear framebuffer that must take precedence.
+        for scanout in self.scanouts.values() {
+            if let Some(id) = scanout.surface_id {
+                self.display.borrow_mut().set_scanout_rotation(id, 0);
+            }
+        }
+        self.stop_boot_linear_fb();
+        // Snapshot scanout 0's linear backing before releasing UEFI resources so
+        // ExitBootServices -> WDDM handoff keeps displaying bootgfx / BasicDisplay.
+        if let Some(scanout) = self.scanouts.get(&0) {
+            if let Some(res_id) = scanout.resource_id {
+                if let Some(res) = self.resources.get(&res_id.get()) {
+                    if let Some(iovecs) = &res.backing_iovecs {
+                        let w = scanout.width;
+                        let h = scanout.height;
+                        if !iovecs.is_empty() && w > 0 && h > 0 && w <= 4096 && h <= 4096 {
+                            let stride = w.saturating_mul(4);
+                            info!(
+                                "gpu reset: preserving boot linear fb {}x{} ({} iovecs) for post-ExitBootServices polling",
+                                w, h, iovecs.len()
+                            );
+                            self.boot_frame_retired = true;
+                            self.boot_linear_fb = Some(BootLinearFb {
+                                width: w,
+                                height: h,
+                                stride,
+                                // UEFI GOP PixelBlueGreenRedReserved8BitPerColor = XRGB8888 (B,G,R,X in memory)
+                                fourcc: u32::from_le_bytes(*b"XR24"),
+                                iovecs: iovecs.clone(),
+                                surface_id: None,
+                                staging: Vec::new(),
+                                last_hash: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         for scanout in self.scanouts.values_mut() {
             scanout.resource_id = None;
             // Drop the previous guest's surface: update_scanout_resource() only recreates a

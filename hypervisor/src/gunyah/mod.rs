@@ -359,20 +359,80 @@ fn map_cma_region(
 /// host (the DT compatible is identical across generations), but the host kernel
 /// tracks the SoC line. Pre-6.6 hosts (sm8650 era) carry the older RM.
 pub(crate) fn host_kernel_pre_6_6() -> bool {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .and_then(|r| {
-            let mut it = r.trim().split('.');
-            let major: u32 = it.next()?.parse().ok()?;
-            let minor: u32 = it
-                .next()?
-                .split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse()
-                .ok()?;
-            Some((major, minor) < (6, 6))
-        })
-        .unwrap_or(false)
+    host_kernel_version().is_some_and(|v| v < (6, 6))
+}
+
+fn host_kernel_version() -> Option<(u32, u32)> {
+    parse_kernel_version(&std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?)
+}
+
+fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
+    let mut it = release.trim().split('.');
+    let major: u32 = it.next()?.parse().ok()?;
+    let minor: u32 = it
+        .next()?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor))
+}
+
+/// Whether the regions that have a `/reserved-memory` node must be handed to the kernel only after
+/// GH_VM_START.
+///
+/// In an unprotected VM the 6.18 host driver registers EVERY region it knows of at start time as a
+/// demand-paged range. The RM then walks `/reserved-memory`, finds no memparcel for our node, and
+/// registers the same range a second time, as VMMIO. The two overlap and GH_VM_START fails with
+/// NORESOURCE; on SM8950 (RM cc96a0634) the cleanup after that failure trips an assert in the RM's
+/// memparcel.c, which resets the whole phone.
+///
+/// A protected VM never gets there because the driver registers only LEND'd regions for it: the RM
+/// makes the range VMMIO, and the first guest access faults the page in from the binding. Adding
+/// the binding after the start gives an unprotected VM the same arrangement.
+///
+/// Protected VMs and older host kernels keep handing everything over before the start: 6.1 has no
+/// demand paging and needs the memparcel to exist by then, 6.6 registers only LEND'd regions, and
+/// 6.12 has not been measured. GUNYAH_SHARE_AFTER_START=0/1 forces either way for unprotected VMs.
+fn shares_after_start(protection_type: ProtectionType) -> bool {
+    share_after_start_policy(
+        protection_type,
+        host_kernel_version(),
+        std::env::var("GUNYAH_SHARE_AFTER_START").ok().as_deref(),
+    )
+}
+
+fn share_after_start_policy(
+    protection_type: ProtectionType,
+    kernel: Option<(u32, u32)>,
+    force: Option<&str>,
+) -> bool {
+    if protection_type.isolates_memory() {
+        return false;
+    }
+    match force {
+        Some("0") => false,
+        Some("1") => true,
+        _ => kernel.is_some_and(|v| v >= (6, 18)),
+    }
+}
+
+/// Whether crosvm describes regions of this purpose to the guest with a `/reserved-memory` node.
+fn has_reserved_memory_node(purpose: MemoryRegionPurpose) -> bool {
+    match purpose {
+        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+        MemoryRegionPurpose::Drm2KgslPool
+        | MemoryRegionPurpose::DynamicTestPool
+        | MemoryRegionPurpose::GpuPool
+        | MemoryRegionPurpose::GpuPoolGuest
+        | MemoryRegionPurpose::MediaPool
+        | MemoryRegionPurpose::MediaPoolGuest
+        | MemoryRegionPurpose::PciBootFramebuffer
+        | MemoryRegionPurpose::SharedFramebuffer
+        | MemoryRegionPurpose::StaticSwiotlbRegion
+        | MemoryRegionPurpose::VenusPool => true,
+        _ => false,
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -400,6 +460,7 @@ pub struct GunyahVm {
     /// Re-sharing a label drops the previous backing (host already reclaimed it),
     /// so this does not grow with blob map/unmap churn.
     blob_regions: Arc<Mutex<BTreeMap<u32, Box<dyn MappedRegion>>>>,
+    boot_framebuffer: Arc<Mutex<Option<(GuestAddress, Box<dyn MappedRegion>)>>>,
     /// Long-term pins held over runtime-shared blobs between the SHARE ioctl and the guest's
     /// accept, keyed by the same label as `blob_regions`. See `pin.rs`.
     blob_pins: Arc<Mutex<BTreeMap<u32, pin::LongtermPin>>>,
@@ -479,6 +540,8 @@ impl GunyahVm {
                     MemoryRegionPurpose::ReservedMemory => true,
                     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
                     MemoryRegionPurpose::SharedFramebuffer => false,
+                    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+                    MemoryRegionPurpose::PciBootFramebuffer => false,
                     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
                     MemoryRegionPurpose::StaticSwiotlbRegion => false,
                 }
@@ -754,7 +817,11 @@ impl GunyahVm {
                 // wherever they landed -- so the outcome is recorded rather than returned, and the
                 // one thing that reads it is the GPU transport that cannot survive being wrong.
                 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-                if region.options.purpose == MemoryRegionPurpose::SharedFramebuffer {
+                if matches!(
+                    region.options.purpose,
+                    MemoryRegionPurpose::SharedFramebuffer
+                        | MemoryRegionPurpose::PciBootFramebuffer
+                ) {
                     let prep =
                         prepare_shared_framebuffer(&region, cfg.prepare_lend_mthp.is_some());
                     guest_mem.set_framebuffer_prep(prep);
@@ -847,7 +914,9 @@ impl GunyahVm {
                 } else {
                     None
                 };
-                if share_len != 0 {
+                let after_start = shares_after_start(cfg.protection_type)
+                    && has_reserved_memory_node(region.options.purpose);
+                if share_len != 0 && !after_start {
                     // SAFETY: guest regions are guaranteed not to overlap.
                     unsafe {
                         set_user_memory_region(
@@ -877,6 +946,7 @@ impl GunyahVm {
             mem_slot_gaps: Arc::new(Mutex::new(BinaryHeap::new())),
             pinned_regions: Arc::new(Mutex::new(Vec::new())),
             blob_regions: Arc::new(Mutex::new(BTreeMap::new())),
+            boot_framebuffer: Arc::new(Mutex::new(None)),
             blob_pins: Arc::new(Mutex::new(BTreeMap::new())),
             routes: Arc::new(Mutex::new(HashSet::new())),
             hv_cfg: cfg,
@@ -1015,6 +1085,7 @@ impl GunyahVm {
             mem_slot_gaps: self.mem_slot_gaps.clone(),
             pinned_regions: self.pinned_regions.clone(),
             blob_regions: self.blob_regions.clone(),
+            boot_framebuffer: self.boot_framebuffer.clone(),
             blob_pins: self.blob_pins.clone(),
             routes: self.routes.clone(),
             hv_cfg: self.hv_cfg,
@@ -1086,12 +1157,52 @@ impl GunyahVm {
         let ret = unsafe { ioctl(self, GH_VM_START) };
         if ret == 0 {
             self.share_probe();
+            self.share_reserved_regions()?;
             self.share_guest_ram_window()?;
             Ok(())
         } else {
             base::error!("GH-DIAG: GH_VM_START failed");
             errno_result()
         }
+    }
+
+    /// Hand over the regions `GunyahVm::new` held back, see `shares_after_start`.
+    fn share_reserved_regions(&self) -> Result<()> {
+        if !shares_after_start(self.hv_cfg.protection_type) {
+            return Ok(());
+        }
+        for region in self.guest_mem.regions() {
+            if region.options.file_backed.is_some()
+                || !has_reserved_memory_node(region.options.purpose)
+            {
+                continue;
+            }
+            let share_len = region.options.boot_share_len(region.size.try_into().unwrap());
+            if share_len == 0 {
+                continue;
+            }
+            base::info!(
+                "GH: sharing {:?} gpa={:#x} size={:#x} after GH_VM_START",
+                region.options.purpose,
+                region.guest_addr.offset(),
+                share_len,
+            );
+            // SAFETY: guest regions are guaranteed not to overlap, and `guest_mem` keeps the host
+            // mapping alive for as long as this VM.
+            unsafe {
+                set_user_memory_region(
+                    &self.vm,
+                    region.index as MemSlot,
+                    false,
+                    // Data only.
+                    false,
+                    region.guest_addr.offset(),
+                    share_len,
+                    region.host_addr as *mut u8,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Hand the guest's RAM over, now that there is a VM to hand it to.
@@ -1129,22 +1240,30 @@ impl GunyahVm {
 
             // DROIDVM_SHIM_PARCEL_MB: hand the window over in parcels of at most this many MiB.
             //
-            // Zero, the default, means one parcel however big the window is. It is worth a knob
-            // because the cost of building a parcel is not the same everywhere: on android14-6.1
-            // the resource manager assembles it from every folio there and then (~3.4 s for
-            // 4 GiB), while the 6.12 driver demand-pages it (~60 ms). Splitting spends memparcels
-            // -- MAX_MEMPARCEL_PER_VM is 1024 for the whole VM, shared with Android's own -- and
-            // buys nothing unless something is measured to be faster for it, so nobody gets it
-            // without asking.
-            let chunk = std::env::var("DROIDVM_SHIM_PARCEL_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|mb| mb << 20)
-                .filter(|c| *c != 0)
-                // A parcel is built out of folios; a chunk that is not a whole number of them
-                // would hand the guest a boundary in the middle of one.
-                .map(|c| c.next_multiple_of(2 << 20).min(size))
-                .unwrap_or(size);
+            // On android14-6.1 (pre-6.6 Gunyah RM), a single >4 GiB memparcel can exhaust RM/DMA
+            // assembly buffers or trigger host watchdog hangs when starting 8 GiB+ VMs, so default
+            // to 2048 MiB parcels when unset/empty/unparseable on pre-6.6 hosts (explicit "0"
+            // still forces one parcel). On 6.6+/6.12 hosts, demand-paged parcels default to one
+            // parcel unless overridden.
+            let default_chunk = if host_kernel_pre_6_6() {
+                (2048u64 << 20).min(size)
+            } else {
+                size
+            };
+            let chunk = match std::env::var("DROIDVM_SHIM_PARCEL_MB") {
+                Ok(v) => match v.trim().parse::<u64>() {
+                    Ok(0) => size,
+                    Ok(mb) => mb
+                        .checked_mul(1 << 20)
+                        // A parcel is built out of folios; a chunk that is not a whole number of
+                        // them would hand the guest a boundary in the middle of one.
+                        .and_then(|c| c.checked_next_multiple_of(2 << 20))
+                        .map(|c| c.min(size))
+                        .unwrap_or(size),
+                    Err(_) => default_chunk,
+                },
+                Err(_) => default_chunk,
+            };
             let nparcels = size.div_ceil(chunk);
             if nparcels > abi::SHIM_MAX_PARCELS as u64 {
                 base::error!(
@@ -1220,6 +1339,32 @@ impl GunyahVm {
                     .ok_or_else(|| Error::new(EINVAL))?,
             )
             .map_err(|_| Error::new(EINVAL))?;
+            if let Some((address, mapping)) = self.boot_framebuffer.lock().take() {
+                let size = mapping.size() as u64;
+                match self.share_blob(address, mapping, None, 0, false, false) {
+                    Ok(handle) => {
+                        let parcel = abi::ShimParcel {
+                            handle,
+                            reserved: 0,
+                            base: address.offset(),
+                            size,
+                        };
+                        let dst = ho
+                            .checked_add(core::mem::offset_of!(abi::ShimHandoff, framebuffer) as u64)
+                            .ok_or_else(|| Error::new(EINVAL))?;
+                        // SAFETY: ShimParcel is repr(C) with initialized integer fields and no padding.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                (&parcel as *const abi::ShimParcel).cast::<u8>(),
+                                core::mem::size_of::<abi::ShimParcel>(),
+                            )
+                        };
+                        mem.write_all_at_addr(bytes, dst).map_err(|_| Error::new(EINVAL))?;
+                        base::info!("GH-SHIM: offered GPU framebuffer at {:#x}", address.offset());
+                    }
+                    Err(error) => base::warn!("GH-SHIM: boot framebuffer SHARE failed: {error}"),
+                }
+            }
             // Last, and only now.
             mem.write_obj_at_addr(
                 1u64,
@@ -1643,6 +1788,7 @@ impl Vm for GunyahVm {
             mem_slot_gaps: self.mem_slot_gaps.clone(),
             pinned_regions: self.pinned_regions.clone(),
             blob_regions: self.blob_regions.clone(),
+            boot_framebuffer: self.boot_framebuffer.clone(),
             blob_pins: self.blob_pins.clone(),
             routes: self.routes.clone(),
             hv_cfg: self.hv_cfg,
@@ -2227,5 +2373,51 @@ impl Vcpu for GunyahVcpu {
 
     unsafe fn enable_raw_capability(&self, _cap: u32, _args: &[u64; 4]) -> Result<()> {
         unimplemented!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_version_parsing() {
+        assert_eq!(
+            parse_kernel_version("6.18.21-android17-5-maybe-dirty-4k\n"),
+            Some((6, 18))
+        );
+        assert_eq!(parse_kernel_version("6.1.118-android14-11"), Some((6, 1)));
+        assert_eq!(parse_kernel_version("7.0-rc1"), Some((7, 0)));
+        assert_eq!(parse_kernel_version("garbage"), None);
+    }
+
+    #[test]
+    fn share_after_start_leaves_older_hosts_alone() {
+        let unprotected = ProtectionType::Unprotected;
+        for kernel in [None, Some((6, 1)), Some((6, 6)), Some((6, 12))] {
+            assert!(!share_after_start_policy(unprotected, kernel, None));
+        }
+        assert!(share_after_start_policy(unprotected, Some((6, 18)), None));
+    }
+
+    #[test]
+    fn share_after_start_never_applies_to_protected_vms() {
+        for protection_type in [
+            ProtectionType::Protected,
+            ProtectionType::ProtectedWithCustomFirmware,
+            ProtectionType::ProtectedWithoutFirmware,
+            ProtectionType::ProtectedPseudoUnprotected,
+        ] {
+            for force in [None, Some("1")] {
+                assert!(!share_after_start_policy(protection_type, Some((6, 18)), force));
+            }
+        }
+    }
+
+    #[test]
+    fn share_after_start_can_be_forced() {
+        let unprotected = ProtectionType::Unprotected;
+        assert!(!share_after_start_policy(unprotected, Some((6, 18)), Some("0")));
+        assert!(share_after_start_policy(unprotected, Some((6, 12)), Some("1")));
     }
 }

@@ -29,6 +29,15 @@ mod virtio_mmio_device;
 mod virtio_pci_common_config;
 mod virtio_pci_device;
 
+/// Offset of the boot framebuffer in the existing GPU host-visible BAR.
+pub fn gpu_boot_framebuffer_offset(bar_size: u64, framebuffer_size: u64) -> Option<u64> {
+    let reserve = framebuffer_size.checked_next_power_of_two()?;
+    let offset = bar_size.checked_sub(reserve)?;
+    // The PCI transport rounds the advertised shared memory size up to the BAR
+    // size. Keep that rounded size, so firmware sees the same resource layout.
+    (offset.checked_next_power_of_two()? == bar_size).then_some(offset)
+}
+
 pub mod block;
 pub mod console;
 #[cfg(feature = "gpu")]
@@ -57,6 +66,8 @@ pub use self::descriptor_utils::Reader;
 pub use self::descriptor_utils::Writer;
 #[cfg(feature = "gpu")]
 pub use self::gpu::DisplayBackend;
+#[cfg(feature = "gpu")]
+pub use self::gpu::DisplayTapBackend;
 #[cfg(feature = "gpu")]
 pub use self::gpu::Gpu;
 #[cfg(feature = "gpu")]
@@ -142,6 +153,8 @@ cfg_if::cfg_if! {
 }
 
 use std::cmp;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::convert::TryFrom;
 
 use futures::channel::oneshot;
@@ -281,10 +294,35 @@ pub fn copy_config(dst: &mut [u8], dst_offset: u64, src: &[u8], src_offset: u64)
     }
 }
 
+/// Whether `VIRTIO_RING_F_EVENT_IDX` is offered to virtio devices created in this process.
+///
+/// GenieZone's stage-2 / shared-memory visibility makes the index-based notification
+/// handshakes unreliable with more than one vCPU (qemu-gzvm withdrew the feature under GZVM in
+/// commit a77e3a93f: "The index handshakes are not reliable across the GZ boundary"), so the
+/// GenieZone launcher clears this before any device is created. Other hypervisors keep the
+/// upstream default.
+static EVENT_IDX_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enable or disable `VIRTIO_RING_F_EVENT_IDX` for virtio devices created from now on.
+///
+/// Must be called before devices are created; `base_features` is process-global state and is
+/// read by every device constructor.
+pub fn set_event_idx_enabled(enabled: bool) {
+    EVENT_IDX_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// Returns whether `VIRTIO_RING_F_EVENT_IDX` is currently offered.
+pub fn event_idx_enabled() -> bool {
+    EVENT_IDX_ENABLED.load(Ordering::SeqCst)
+}
+
 /// Returns the set of reserved base features common to all virtio devices.
 pub fn base_features(protection_type: ProtectionType) -> u64 {
-    let mut features: u64 =
-        1 << VIRTIO_F_VERSION_1 | 1 << VIRTIO_RING_F_EVENT_IDX | 1 << VIRTIO_F_SUSPEND;
+    let mut features: u64 = 1 << VIRTIO_F_VERSION_1 | 1 << VIRTIO_F_SUSPEND;
+
+    if event_idx_enabled() {
+        features |= 1 << VIRTIO_RING_F_EVENT_IDX;
+    }
 
     if protection_type != ProtectionType::Unprotected {
         features |= 1 << VIRTIO_F_ACCESS_PLATFORM;

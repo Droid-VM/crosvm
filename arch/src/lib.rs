@@ -368,6 +368,7 @@ pub struct PciConfig {
 /// Simple framebuffer parameters for the guest.
 #[derive(Clone, Debug)]
 pub struct SimplefbParams {
+    pub gpu_boot_in_bar: bool,
     pub width: u32,
     pub height: u32,
     pub format: String,
@@ -473,6 +474,7 @@ pub struct VmComponents {
         any(target_os = "android", target_os = "linux")
     ))]
     pub normalized_cpu_ipc_ratios: BTreeMap<usize, u32>,
+    pub pci_boot_framebuffer: bool,
     pub pci_config: PciConfig,
     pub pflash_block_size: u32,
     pub pflash_image: Option<File>,
@@ -486,6 +488,7 @@ pub struct VmComponents {
     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
     pub sve_config: SveConfig,
     pub swiotlb: Option<u64>,
+    pub tpm2_state_path: Option<PathBuf>,
     pub vcpu_affinity: Option<VcpuAffinity>,
     pub vcpu_count: usize,
     #[cfg(all(

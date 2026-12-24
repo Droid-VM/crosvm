@@ -52,6 +52,18 @@ fn fdt_create_shm_device(
 }
 
 impl VmAArch64 for GunyahVm {
+    fn set_boot_framebuffer(
+        &self,
+        address: GuestAddress,
+        mapping: Box<dyn base::MappedRegion>,
+    ) -> Result<()> {
+        if !self.hv_cfg.protection_type.shares_guest_ram() {
+            return Err(Error::new(libc::ENOSYS));
+        }
+        self.boot_framebuffer.lock().replace((address, mapping));
+        Ok(())
+    }
+
     fn get_hypervisor(&self) -> &dyn Hypervisor {
         &self.gh
     }
@@ -246,6 +258,7 @@ impl VmAArch64 for GunyahVm {
                 MemoryRegionPurpose::ProtectedFirmwareRegion => false,
                 MemoryRegionPurpose::ReservedMemory => false,
                 MemoryRegionPurpose::SharedFramebuffer => true,
+                MemoryRegionPurpose::PciBootFramebuffer => true,
                 MemoryRegionPurpose::StaticSwiotlbRegion => true,
             };
 

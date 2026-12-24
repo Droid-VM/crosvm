@@ -570,6 +570,7 @@ static struct h264_rfb_client* claim_slot(vnc_h264_rfb_t* broker, rfbClientPtr c
  * enrolled keeps the pixel path, which is a worse picture and not a broken one. */
 static void enroll_stream(vnc_h264_rfb_t* broker, rfbClientPtr cl) {
     struct h264_rfb_client* entry;
+    vnc_server_t* server;
 
     pthread_mutex_lock(&broker->lock);
     if (broker->detached) {
@@ -596,7 +597,11 @@ static void enroll_stream(vnc_h264_rfb_t* broker, rfbClientPtr cl) {
     broker->stream_count++;
     /* A join is a demand for an IDR, and the Rust side is what can ask the encoder for one. */
     broker->join_generation++;
+    server = broker->server;
     pthread_mutex_unlock(&broker->lock);
+    /* ...and it has to be woken to ask: the producer skips frames while nobody watches, and a
+     * guest that has gone idle would never give it another to start the stream on. */
+    vnc_server_wake(server);
 
     rfbLog("VNC h264-rfb: %s asked for encoding 50; waiting for a sync frame to start it on\n",
            cl->host ? cl->host : "?");

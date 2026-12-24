@@ -232,7 +232,18 @@ const AARCH64_PMRESET_SIZE: u64 = 0x1000;
 // frame) that mbi-alias and the MADT's GIC MSI Frame point at; an MSI's address is its
 // MSI_SETSPI_NS. The MBI SPIs follow the ones the board wires (AARCH64_GIC_NR_SPIS).
 const AARCH64_MBI_FRAME_ADDR: u64 = 0x7000;
-const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
+pub(crate) const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
+// TCG PC Client TPM 2.0 CRB MMIO region (4 KiB page; Control Area at +0x40, data buffer +0x80..).
+// Placed at 0x9000 so 0x8000 stays reserved for Goldfish Battery (wip/virtio-mmio / #25);
+// edk2-gunyah#13 reads the doorbell base dynamically from FDT `tcg,tpm-crb` `reg`.
+pub(crate) const AARCH64_TPM_CRB_ADDR: u64 = 0x9000;
+pub(crate) const AARCH64_TPM_CRB_SIZE: u64 = 0x1000;
+
+// Ensure `ShimHandoff` at offset 0 of the shared handoff region can never overlap the Start Method 8
+// TPM 2.0 CRB page placed at `TPM_CRB_SHARED_OFFSET`.
+const _: () = assert!(
+    std::mem::size_of::<hypervisor::gunyah_shim_abi::ShimHandoff>() <= devices::tpm_crb::TPM_CRB_SHARED_OFFSET as usize
+);
 // The GPIO controller gets one 4k page
 const AARCH64_GPIO_SIZE: u64 = 0x1000;
 // The GPIO controller uses a fixed high SPI (like the vmwdt) so it does not
@@ -665,7 +676,7 @@ fn init_handoff(mem: &GuestMemory, at: GuestAddress) -> std::result::Result<(), 
     let bytes = unsafe {
         std::slice::from_raw_parts(
             &handoff as *const abi::ShimHandoff as *const u8,
-            std::mem::size_of::<abi::ShimHandoff>(),
+            std::mem::size_of::<hypervisor::gunyah_shim_abi::ShimHandoff>(),
         )
     };
     mem.write_all_at_addr(bytes, at)
@@ -1156,6 +1167,28 @@ impl arch::LinuxArch for AArch64 {
                     .purpose(MemoryRegionPurpose::SharedFramebuffer)
                     .align(2 << 20),
             ));
+        } else if components.pci_boot_framebuffer
+            && hypervisor.check_capability(HypervisorCap::StaticSwiotlbAllocationRequired)
+        {
+            // Gunyah with a GPU and without simplefb: reserve a 64 MiB SHARE'd linear boot
+            // framebuffer aligned to 64 MiB for virtio-gpu PCI BAR4 (covers up to 4K 3840x2400x4
+            // = 36.9 MiB). Exposing GOP FrameBufferBase inside virtio-gpu's BAR4 lets Windows
+            // dxgkrnl hand POST display ownership directly to the WDDM driver and tear down
+            // BasicDisplay. Headless VMs (pci_boot_framebuffer == false) skip this allocation.
+            const PCI_BOOT_FB_SIZE: u64 = 64 * 1024 * 1024;
+            let fb_addr = top.next_multiple_of(PCI_BOOT_FB_SIZE);
+            memory_regions.push((
+                GuestAddress(fb_addr),
+                PCI_BOOT_FB_SIZE,
+                MemoryRegionOptions::new()
+                    .purpose(MemoryRegionPurpose::PciBootFramebuffer)
+                    .align(2 << 20),
+            ));
+            base::info!(
+                "GH-BOOT-FB: PCI BAR4 linear framebuffer {:#x}..{:#x} (64 MiB)",
+                fb_addr,
+                fb_addr + PCI_BOOT_FB_SIZE,
+            );
         }
 
         Ok(memory_regions)
@@ -1481,6 +1514,14 @@ impl arch::LinuxArch for AArch64 {
             .into_iter()
             .map(|(dev, jail_orig)| (dev.into_pci_device().unwrap(), jail_orig))
             .collect();
+        let pci_boot_fb = mem
+            .regions()
+            .find(|r| r.options.purpose == MemoryRegionPurpose::PciBootFramebuffer)
+            .map(|r| (r.guest_addr.offset(), r.size as u64));
+        if let Some((fb_gpa, fb_size)) = pci_boot_fb {
+            system_allocator.set_pci_boot_framebuffer(fb_gpa, fb_size);
+        }
+
         let (pci, pci_irqs, mut pid_debug_label_map, _amls, _gpe_scope_amls) =
             arch::generate_pci_root(
                 pci_devices,
@@ -1500,6 +1541,67 @@ impl arch::LinuxArch for AArch64 {
                 swap_controller,
             )
             .map_err(Error::CreatePciRoot)?;
+
+        // Alias the boot framebuffer at the reserved end of the existing GPU
+        // shared-memory BAR. Keep the FDT reservation on the original RAM range.
+        let mut boot_framebuffer_bar = None;
+        if matches!(vm.hypervisor_kind(), HypervisorKind::Gunyah)
+            && components.simplefb.as_ref().is_some_and(|fb| fb.gpu_boot_in_bar)
+        {
+            if let Some(region) = mem.regions()
+                .find(|region| region.options.purpose == MemoryRegionPurpose::SharedFramebuffer)
+            {
+                let gpu_bars: Vec<_> = (0..32)
+                    .flat_map(|dev| (0..8).map(move |func| PciAddress { bus: 0, dev, func }))
+                    .filter(|&address| pci.config_space_read(address, 0) == 0x1050_1af4)
+                    .filter_map(|address| {
+                        let allocation = resources::Alloc::PciBar {
+                            bus: address.bus,
+                            dev: address.dev,
+                            func: address.func,
+                            bar: 2, // VirtIO host-visible shared-memory BAR
+                        };
+                        system_allocator.mmio_allocator(MmioType::High)
+                            .get(&allocation)
+                            .map(|(range, _)| *range)
+                    })
+                    .collect();
+                if let [bar] = gpu_bars.as_slice() {
+                    let result = (|| -> anyhow::Result<u64> {
+                        let aperture_size = bar.end - bar.start + 1;
+                        let tail = devices::virtio::gpu_boot_framebuffer_offset(aperture_size, region.size as u64)
+                            .ok_or_else(|| anyhow::anyhow!("boot framebuffer would change the BAR size"))?;
+                        // The vCPUs have not started, so use the host allocation and
+                        // let EDK2 verify that firmware kept it at the same address.
+                        let alias = bar.start.checked_add(tail)
+                            .ok_or_else(|| anyhow::anyhow!("boot framebuffer address overflow"))?;
+                        let end = alias.checked_add(region.size as u64 - 1)
+                            .ok_or_else(|| anyhow::anyhow!("boot framebuffer range overflow"))?;
+                        anyhow::ensure!(end <= bar.end, "boot framebuffer exceeds GPU BAR2");
+                        let (backing, offset) = mem.offset_from_base(region.guest_addr)?;
+                        let file = File::from(base::SafeDescriptor::try_from(
+                            backing as &dyn base::AsRawDescriptor,
+                        )?);
+                        let mapping = MemoryMappingBuilder::new(region.size)
+                            .from_file(&file)
+                            .offset(offset)
+                            .align(2 << 20)
+                            .build()?;
+                        vm.set_boot_framebuffer(GuestAddress(alias), Box::new(mapping))?;
+                        Ok(alias)
+                    })();
+                    match result {
+                        Ok(alias) => {
+                            base::info!("GPU-BOOT-BAR: queued BAR2 tail at {alias:#x} ({} bytes)", region.size);
+                            boot_framebuffer_bar = Some(alias);
+                        }
+                        Err(error) => base::warn!("GPU-BOOT-BAR: keeping the RAM framebuffer: {error:#}"),
+                    }
+                } else {
+                    base::debug!("GPU-BOOT-BAR: found {} GPU framebuffer apertures", gpu_bars.len());
+                }
+            }
+        }
 
         let pci_root = Arc::new(Mutex::new(pci));
         let pci_bus = Arc::new(Mutex::new(PciConfigMmio::new(pci_root.clone(), 12)));
@@ -1587,6 +1689,21 @@ impl arch::LinuxArch for AArch64 {
             virtio_mmio_fdt.push((base, devices::virtio::VIRTIO_MMIO_REGION_SZ, irq, edge));
         }
 
+        let tpm_crb_enabled = components.tpm2_state_path.is_some();
+        let tpm_crb_cfg = components.tpm2_state_path.take().map(|state_path| {
+            let shared_buf = mem
+                .regions()
+                .find(|r| r.options.purpose == MemoryRegionPurpose::ShimHandoff)
+                .and_then(|r| {
+                    let off = devices::tpm_crb::TPM_CRB_SHARED_OFFSET;
+                    if r.size as u64 >= off + AARCH64_TPM_CRB_SIZE {
+                        Some((mem.clone(), r.guest_addr.unchecked_add(off)))
+                    } else {
+                        None
+                    }
+                });
+            (shared_buf, state_path)
+        });
         let (vmwdt_host_tube, vmwdt_control_tube) = Tube::pair().map_err(Error::CreateTube)?;
         let pm = Self::add_arch_devs(
             irq_chip.as_irq_chip_mut(),
@@ -1594,6 +1711,7 @@ impl arch::LinuxArch for AArch64 {
             vcpu_count,
             _vm_evt_wrtube,
             vmwdt_control_tube,
+            tpm_crb_cfg,
         )?;
 
         let pflash_cfg = if let Some(pflash_image) = components.pflash_image.take() {
@@ -1713,6 +1831,7 @@ impl arch::LinuxArch for AArch64 {
                     let domain = *components.vcpu_domains.get(&vcpu).unwrap_or(&(vcpu as u32));
                     virtfreq_size = AARCH64_VIRTFREQ_V2_SIZE;
                     let virt_cpufreq = Arc::new(Mutex::new(VirtCpufreqV2::new(
+                        vcpu,
                         *vcpu_affinity,
                         components.cpu_frequencies.get(&vcpu).unwrap().clone(),
                         components.vcpu_domain_paths.get(&vcpu).cloned(),
@@ -1771,6 +1890,22 @@ impl arch::LinuxArch for AArch64 {
 
         let psci_version = vcpus[0].get_psci_version().map_err(Error::GetPsciVersion)?;
 
+        // Static swiotlb is only allocated when the hypervisor requires it.  GenieZone does not
+        // (guest RAM is mapped directly into the host), so even if the launcher still passes
+        // `--swiotlb` do not advertise a restricted-dma-pool: create_fdt() would otherwise emit
+        // a size-only pool plus a PCI memory-region phandle, and the guest would reserve and
+        // bounce through RAM the VMM never set aside.  Gunyah/KVM keep their existing shape.
+        let swiotlb_fdt = if matches!(vm.hypervisor_kind(), HypervisorKind::Geniezone) {
+            None
+        } else {
+            components.swiotlb.map(|size| {
+                (
+                    get_swiotlb_addr(vm_block, size, vm.get_hypervisor()),
+                    size,
+                )
+            })
+        };
+
         let pci_cfg = fdt::PciConfigRegion {
             base: arch_memory_layout.pci_cam.start,
             size: arch_memory_layout.pci_cam.len().unwrap(),
@@ -1800,8 +1935,17 @@ impl arch::LinuxArch for AArch64 {
         add_pci_ranges(
             system_allocator.mmio_allocator(MmioType::High),
             fdt::PciAddressSpace::Memory64,
-            true,
+            pci_boot_fb.is_none(),
         );
+        if let Some((fb_gpa, fb_size)) = pci_boot_fb {
+            pci_ranges.push(fdt::PciRange {
+                space: fdt::PciAddressSpace::Memory64,
+                bus_address: fb_gpa,
+                cpu_physical_address: fb_gpa,
+                size: fb_size,
+                prefetchable: true,
+            });
+        }
 
         let (bat_control, bat_mmio_base_and_irq) = match bat_type {
             Some(BatteryType::Goldfish) => {
@@ -2083,6 +2227,10 @@ impl arch::LinuxArch for AArch64 {
             None
         };
 
+        // GenieZone's GICv2m MSI frame: only when there is an MBI doorbell and the hypervisor
+        // is GZVM (Gunyah keeps msi-parent on the GIC node and its existing mbi-ranges path).
+        let gicv2m = mbi.is_some() && matches!(vm.hypervisor_kind(), HypervisorKind::Geniezone);
+
         // The tree has a smaller slot in a pseudo-unprotected VM: it shares a 2 MiB lent region
         // with the shim instead of sitting in 2 MiB of its own at the top of RAM.
         let fdt_max_size = if shares_guest_ram {
@@ -2112,12 +2260,7 @@ impl arch::LinuxArch for AArch64 {
             irq_chip.get_vgic_version() == DeviceKind::ArmVgicV3,
             use_pmu,
             psci_version,
-            components.swiotlb.map(|size| {
-                (
-                    get_swiotlb_addr(vm_block, size, vm.get_hypervisor()),
-                    size,
-                )
-            }),
+            swiotlb_fdt,
             gpu_resv,
             gpu_guest_resv,
             venus_resv,
@@ -2125,6 +2268,7 @@ impl arch::LinuxArch for AArch64 {
             media_guest_resv,
             test_pool_resv,
             shim_handoff_resv,
+            tpm_crb_enabled,
             drm2kgsl_resv,
             bat_mmio_base_and_irq,
             vmwdt_cfg,
@@ -2135,6 +2279,7 @@ impl arch::LinuxArch for AArch64 {
                 fdt::SimplefbDtConfig {
                     addr: fb_addr,
                     size: fb_alloc,
+                    pci_bar: boot_framebuffer_bar,
                     width: sfb.width,
                     height: sfb.height,
                     stride,
@@ -2153,6 +2298,7 @@ impl arch::LinuxArch for AArch64 {
             sbsa_uart_cfg,
             &virtio_mmio_fdt,
             mbi,
+            gicv2m,
         )
         .map_err(Error::CreateFdt)?;
 
@@ -2549,6 +2695,7 @@ impl AArch64 {
         vcpu_count: usize,
         vm_evt_wrtube: &SendTube,
         vmwdt_request_tube: Tube,
+        tpm_crb_cfg: Option<(Option<(GuestMemory, GuestAddress)>, std::path::PathBuf)>,
     ) -> Result<Arc<Mutex<devices::pl061::Pl061>>> {
         let rtc_evt = devices::IrqEdgeEvent::new().map_err(Error::CreateEvent)?;
         let rtc = devices::pl030::Pl030::new(rtc_evt.try_clone().map_err(Error::CloneEvent)?);
@@ -2597,6 +2744,19 @@ impl AArch64 {
             AARCH64_PMRESET_SIZE,
         )
         .expect("failed to add pmreset device");
+
+        // TPM 2.0 CRB MMIO / Start Method 8 shared-RAM doorbell device (enabled only when
+        // `--tpm2-state-path <PATH>` is passed; backed on Android arm64 by embedded libtpms when
+        // compiled with `--features tpm2_crb`).
+        if let Some((tpm_shared_buf, state_path)) = tpm_crb_cfg {
+            let tpm_crb = devices::TpmCrb::new(AARCH64_TPM_CRB_ADDR, tpm_shared_buf, state_path);
+            bus.insert(
+                Arc::new(Mutex::new(tpm_crb)),
+                AARCH64_TPM_CRB_ADDR,
+                AARCH64_TPM_CRB_SIZE,
+            )
+            .expect("failed to add tpm-crb device");
+        }
 
         // PL061 GPIO controller, used to deliver power/sleep button events to the
         // guest's gpio-keys driver (aarch64 has no ACPI power management block).

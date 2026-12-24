@@ -79,7 +79,7 @@ use crate::VcpuSignalHandleInner;
 use crate::Vm;
 use crate::VmAArch64;
 use crate::VmCap;
-use crate::PSCI_0_2;
+use crate::PSCI_1_1;
 
 impl Geniezone {
     /// Get the size of guest physical addresses (IPA) in bits.
@@ -207,6 +207,23 @@ impl VmAArch64 for GeniezoneVm {
 }
 
 impl GeniezoneVcpu {
+    /// The IPA size this VM was created with, read from the VM fd (qemu-gzvm does the same with
+    /// `gzvm_vm_ioctl(GZVM_CHECK_EXTENSION, GZVM_CAP_ARM_VM_IPA_SIZE)`).
+    #[cfg(target_arch = "aarch64")]
+    fn guest_phys_addr_bits(&self) -> u8 {
+        // SAFETY: `self.vm` is a GZVM VM fd; the ioctl only reads a capability value.
+        match unsafe {
+            ioctl_with_val(
+                &self.vm,
+                GZVM_CHECK_EXTENSION,
+                GZVM_CAP_ARM_VM_IPA_SIZE.into(),
+            )
+        } {
+            ret if ret <= 0 => 40,
+            ipa => ipa as u8,
+        }
+    }
+
     fn set_one_geniezone_reg_u64(
         &self,
         gzvm_reg_id: GeniezoneVcpuRegister,
@@ -385,10 +402,330 @@ impl From<VcpuRegAArch64> for GeniezoneVcpuRegister {
     }
 }
 
+/// Guest-visible CPU ID registers on GenieZone.
+///
+/// GZVM passes the host ID registers through to the guest by default.  That means the guest sees
+/// whatever the physical core reports: SVE/SME (which GZVM does not virtualise), a PMU it cannot
+/// use, and a PARANGE that may exceed the IPA size the VM was created with.  qemu-gzvm solves
+/// this by probing the host's ID registers and writing masked values back with
+/// GZVM_SET_ONE_REG (`gzvm_arch_set_id_regs`); this is the same list and the same masks.
+///
+/// GZVM_GET_ONE_REG is not implemented by the kernel driver, so the host values are read with
+/// MRS (Linux traps the ID registers for EL0 when HWCAP_CPUID is set) from one pinned CPU and
+/// cached, so every vCPU of the VM is modelled consistently even on big.LITTLE hosts.
+///
+/// GZVM also rejects ID-register writes on secondary vCPUs, which are created powered off and
+/// get the host's registers when PSCI brings them up.  Only the boot vCPU is programmed here;
+/// this is the same limitation qemu-gzvm documents (the secondaries may report different
+/// feature bits, e.g. MPAMIDR, but the boot CPU's CTR_EL0 and PMU masking are what matter).
+#[cfg(target_arch = "aarch64")]
+mod guest_id_regs {
+    use std::sync::OnceLock;
+
+    use base::warn;
+
+    use super::*;
+    use crate::VcpuAArch64;
+    use crate::VcpuRegAArch64;
+
+    const ID_AA64PFR0_EL1: AArch64SysRegId = AArch64SysRegId::new_unchecked(3, 0, 0, 4, 0);
+    const ID_AA64PFR1_EL1: AArch64SysRegId = AArch64SysRegId::new_unchecked(3, 0, 0, 4, 1);
+    const ID_AA64ZFR0_EL1: AArch64SysRegId = AArch64SysRegId::new_unchecked(3, 0, 0, 4, 4);
+    const ID_AA64SMFR0_EL1: AArch64SysRegId = AArch64SysRegId::new_unchecked(3, 0, 0, 4, 5);
+    const ID_AA64DFR0_EL1: AArch64SysRegId = AArch64SysRegId::new_unchecked(3, 0, 0, 5, 0);
+    const ID_AA64MMFR0_EL1: AArch64SysRegId = AArch64SysRegId::new_unchecked(3, 0, 0, 7, 0);
+
+    /// Read one host ID register with MRS.  `S3_0_C0_C4_4`-style encodings are used for the
+    /// newer registers whose names the assembler in some toolchains does not know.
+    macro_rules! read {
+        ($out:ident, $op0:expr, $op1:expr, $crn:expr, $crm:expr, $op2:expr, $enc:literal) => {{
+            let value: u64;
+            // SAFETY: MRS of an ID register is allowed at EL0 when HWCAP_CPUID is set; the
+            // caller checks that before probing.  Options say this neither reads memory nor
+            // clobbers flags.
+            unsafe {
+                core::arch::asm!(
+                    concat!("mrs {value}, ", $enc),
+                    value = out(reg) value,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            $out.push((
+                AArch64SysRegId::new_unchecked($op0, $op1, $crn, $crm, $op2),
+                value,
+            ));
+        }};
+    }
+
+    fn hwcap_cpuid() -> bool {
+        // SAFETY: getauxval is a plain libc call with no pointer arguments.
+        let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) };
+        hwcap & (1 << 11) != 0 // HWCAP_CPUID
+    }
+
+    fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
+        let mut parts = release.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor_str: String = parts
+            .next()?
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let minor = minor_str.parse::<u32>().ok()?;
+        Some((major, minor))
+    }
+
+    fn host_kernel_version() -> Option<(u32, u32)> {
+        // SAFETY: utsname is plain old data; libc::uname writes a NUL-terminated release string.
+        let (rc, uts) = unsafe {
+            let mut uts: libc::utsname = std::mem::zeroed();
+            let rc = libc::uname(&mut uts);
+            (rc, uts)
+        };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: uts.release is a NUL-terminated C string populated by uname(2).
+        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }
+            .to_str()
+            .ok()?;
+        parse_kernel_version(release)
+    }
+
+    /// The ID registers qemu-gzvm's GZVM_ID_REG_LIST writes, in the same order.  MIDR_EL1 and
+    /// REVIDR_EL1 are not in that list: they are read-only to the guest and GZVM does not
+    /// virtualise them (qemu-gzvm does not write them either).
+    fn probe_host() -> Vec<(AArch64SysRegId, u64)> {
+        let kernel = host_kernel_version();
+        let at_least = |maj: u32, min: u32| kernel.is_some_and(|(m, n)| (m, n) >= (maj, min));
+        let mut regs = Vec::with_capacity(16);
+        read!(regs, 3, 0, 0, 4, 0, "S3_0_C0_C4_0"); // ID_AA64PFR0_EL1
+        read!(regs, 3, 0, 0, 4, 1, "S3_0_C0_C4_1"); // ID_AA64PFR1_EL1
+        // ZFR0 and SMFR0 are unconditionally zeroed for the guest, so avoid trapping MRS
+        // on older kernels that do not emulate SVE/SME ID registers at EL0.
+        regs.push((ID_AA64ZFR0_EL1, 0));
+        regs.push((ID_AA64SMFR0_EL1, 0));
+        read!(regs, 3, 0, 0, 5, 0, "S3_0_C0_C5_0"); // ID_AA64DFR0_EL1
+        read!(regs, 3, 0, 0, 5, 1, "S3_0_C0_C5_1"); // ID_AA64DFR1_EL1
+        read!(regs, 3, 0, 0, 5, 4, "S3_0_C0_C5_4"); // ID_AA64AFR0_EL1
+        read!(regs, 3, 0, 0, 5, 5, "S3_0_C0_C5_5"); // ID_AA64AFR1_EL1
+        read!(regs, 3, 0, 0, 6, 0, "S3_0_C0_C6_0"); // ID_AA64ISAR0_EL1
+        read!(regs, 3, 0, 0, 6, 1, "S3_0_C0_C6_1"); // ID_AA64ISAR1_EL1
+        if at_least(5, 15) {
+            read!(regs, 3, 0, 0, 6, 2, "S3_0_C0_C6_2"); // ID_AA64ISAR2_EL1
+        }
+        read!(regs, 3, 0, 0, 7, 0, "S3_0_C0_C7_0"); // ID_AA64MMFR0_EL1
+        read!(regs, 3, 0, 0, 7, 1, "S3_0_C0_C7_1"); // ID_AA64MMFR1_EL1
+        read!(regs, 3, 0, 0, 7, 2, "S3_0_C0_C7_2"); // ID_AA64MMFR2_EL1
+        if at_least(6, 2) {
+            read!(regs, 3, 0, 0, 7, 3, "S3_0_C0_C7_3"); // ID_AA64MMFR3_EL1
+        }
+        read!(regs, 3, 3, 0, 0, 1, "S3_3_C0_C0_1"); // CTR_EL0
+        regs
+    }
+
+    fn host_regs() -> Option<&'static [(AArch64SysRegId, u64)]> {
+        static HOST_ID_REGS: OnceLock<Option<Vec<(AArch64SysRegId, u64)>>> = OnceLock::new();
+        HOST_ID_REGS
+            .get_or_init(|| {
+                if !hwcap_cpuid() {
+                    return None;
+                }
+                // Probe on one CPU so MIDR (sysfs cpu0) and the feature registers describe the
+                // same core; restore the affinity before returning.
+                let saved = base::get_cpu_affinity().ok();
+                if let Some(first) = saved.as_ref().and_then(|cpus| cpus.first().copied()) {
+                    let _ = base::set_cpu_affinity([first]);
+                }
+                let regs = probe_host();
+                if let Some(saved) = saved {
+                    let _ = base::set_cpu_affinity(saved);
+                }
+                if regs.is_empty() {
+                    None
+                } else {
+                    Some(regs)
+                }
+            })
+            .as_deref()
+    }
+
+    /// Round an IPA size down to the ID_AA64MMFR0.PARANGE encoding (qemu-gzvm's
+    /// `round_down_to_parange_index`).
+    fn parange_index(ipa_bits: u8) -> u64 {
+        match ipa_bits {
+            // Largest pamax_map entry (32, 36, 40, 42, 44, 48, 52) not above ipa_bits.
+            0..=35 => 0,
+            36..=39 => 1,
+            40..=41 => 2,
+            42..=43 => 3,
+            44..=47 => 4,
+            48..=51 => 5,
+            _ => 6,
+        }
+    }
+
+    /// Mask one host ID-register value into what the guest may see (qemu-gzvm's
+    /// `gzvm_mask_sve_sme` / `gzvm_mask_pmu` / `gzvm_override_ipa_size`).
+    fn masked_id_reg(id: AArch64SysRegId, host_value: u64, parange: u64) -> u64 {
+        let mut value = host_value;
+        if id == ID_AA64PFR0_EL1 {
+            // SVE is not virtualised by GZVM (crosvm reports VmCap::Sve = false).
+            value &= !(0xfu64 << 32);
+        } else if id == ID_AA64PFR1_EL1 {
+            // SME and NMI are not virtualised by GZVM.
+            value &= !((0xfu64 << 24) | (0xfu64 << 36));
+        } else if id == ID_AA64DFR0_EL1 {
+            // No PMU: crosvm reports HypervisorCap::ArmPmuV3 = false and does not expose a
+            // PMU node, so a guest that saw PMUVER != 0 would program a missing PMU.
+            value &= !(0xfu64 << 8);
+        } else if id == ID_AA64ZFR0_EL1 || id == ID_AA64SMFR0_EL1 {
+            value = 0;
+        } else if id == ID_AA64MMFR0_EL1 {
+            // Linux marks PARANGE as FTR_HIDDEN for EL0 MRS (reading 0), while a host
+            // exposing a larger PARANGE must still not exceed the VM's stage-2 IPA width.
+            // Override PARANGE directly with the VM's configured IPA encoding.
+            value = (value & !0xfu64) | (parange & 0xfu64);
+        }
+        value
+    }
+
+    /// Mask and write the guest ID registers of the boot vCPU.  Failures are warnings: qemu-gzvm
+    /// does the same, so a kernel that rejects a register does not stop the VM from booting.
+    pub(super) fn apply(vcpu: &GeniezoneVcpu) {
+        let Some(host) = host_regs() else {
+            warn!("geniezone: cannot probe host ID registers; guest keeps GZVM defaults");
+            return;
+        };
+        let parange = parange_index(vcpu.guest_phys_addr_bits());
+        let mut failed = 0u32;
+        for (id, host_value) in host {
+            let value = masked_id_reg(*id, *host_value, parange);
+            if let Err(e) = vcpu.set_one_reg(VcpuRegAArch64::System(*id), value) {
+                failed += 1;
+                warn!(
+                    "geniezone: failed to set ID register {id:?} (value {value:#x}): {e}",
+                );
+            }
+        }
+        if failed > 0 {
+            warn!(
+                "geniezone: {failed}/{} ID register writes failed; guest ID registers are only \
+                 partially masked",
+                host.len()
+            );
+        } else {
+            base::info!(
+                "geniezone: wrote {} masked ID registers to the boot vCPU (PMU/SVE/SME/NMI \
+                 cleared, PARANGE={})",
+                host.len(),
+                parange
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const MASK4: u64 = 0xf;
+
+        #[test]
+        fn masks_sve_sme_nmi() {
+            let pfr0 = masked_id_reg(ID_AA64PFR0_EL1, 0x0001_0001_0011_0011, 5);
+            assert_eq!(pfr0 & (MASK4 << 32), 0, "SVE must be cleared");
+            assert_eq!(
+                pfr0 & !(MASK4 << 32),
+                0x0001_0001_0011_0011 & !(MASK4 << 32)
+            );
+
+            let pfr1 = masked_id_reg(ID_AA64PFR1_EL1, 0x0000_00ff_0000_00ff, 5);
+            assert_eq!(pfr1 & (MASK4 << 24), 0, "SME must be cleared");
+            assert_eq!(pfr1 & (MASK4 << 36), 0, "NMI must be cleared");
+            assert_eq!(
+                pfr1 & !((MASK4 << 24) | (MASK4 << 36)),
+                0x0000_00ff_0000_00ff & !((MASK4 << 24) | (MASK4 << 36))
+            );
+        }
+
+        #[test]
+        fn masks_pmu() {
+            let dfr0 = masked_id_reg(ID_AA64DFR0_EL1, 0x0000_0000_0000_0706, 5);
+            assert_eq!(dfr0 & (MASK4 << 8), 0, "PMUVER must be cleared");
+            assert_eq!(dfr0 & !(MASK4 << 8), 0x706 & !(MASK4 << 8));
+        }
+
+        #[test]
+        fn zeroes_zfr0_and_smfr0() {
+            assert_eq!(masked_id_reg(ID_AA64ZFR0_EL1, u64::MAX, 5), 0);
+            assert_eq!(masked_id_reg(ID_AA64SMFR0_EL1, u64::MAX, 5), 0);
+        }
+
+        #[test]
+        fn sets_parange_to_vm_ipa() {
+            // PARANGE is bits 3:0.  EL0 MRS reads 0 (FTR_HIDDEN); IPA 48 bits -> index 5.
+            assert_eq!(
+                masked_id_reg(ID_AA64MMFR0_EL1, 0x2000_0111_ff00_0000, 5),
+                0x2000_0111_ff00_0005
+            );
+            // A host reporting 6 (52 bits) is clamped down to a 40-bit VM's index 2.
+            assert_eq!(
+                masked_id_reg(ID_AA64MMFR0_EL1, 0x2000_0111_ff00_0006, 2),
+                0x2000_0111_ff00_0002
+            );
+        }
+
+        #[test]
+        fn leaves_other_registers_alone() {
+            let isar0 = 0x0021_1111_1021_2120;
+            assert_eq!(
+                masked_id_reg(AArch64SysRegId::new_unchecked(3, 0, 0, 6, 0), isar0, 5),
+                isar0
+            );
+        }
+
+        #[test]
+        fn parange_index_rounds_down() {
+            assert_eq!(parange_index(32), 0);
+            assert_eq!(parange_index(35), 0);
+            assert_eq!(parange_index(36), 1);
+            assert_eq!(parange_index(40), 2);
+            assert_eq!(parange_index(48), 5);
+            assert_eq!(parange_index(52), 6);
+            assert_eq!(parange_index(64), 6);
+        }
+
+        #[test]
+        fn parses_android_kernel_versions() {
+            assert_eq!(
+                parse_kernel_version("5.10.209-android12-9-00001-g12345"),
+                Some((5, 10))
+            );
+            assert_eq!(
+                parse_kernel_version("5.15.148-android13-8"),
+                Some((5, 15))
+            );
+            assert_eq!(
+                parse_kernel_version("6.6.30-android15-8-gabcdef"),
+                Some((6, 6))
+            );
+            assert_eq!(parse_kernel_version("6.12-rc1"), Some((6, 12)));
+        }
+    }
+}
+
 impl VcpuAArch64 for GeniezoneVcpu {
-    fn init(&self, _features: &[VcpuFeature]) -> Result<()> {
-        // Geniezone init vcpu in creation
-        // Return Ok since aarch64/src/lib.rs will use this
+    fn init(&self, features: &[VcpuFeature]) -> Result<()> {
+        // GZVM initialises secondary vCPUs in the PSCI powered-off state and rejects
+        // GZVM_SET_ONE_REG of their ID registers (qemu-gzvm's gzvm_arch_put_registers notes
+        // EINVAL from the first ID register write on every secondary). Only the boot vCPU is
+        // programmed; `PowerOff` is set exactly for the others.
+        #[cfg(target_arch = "aarch64")]
+        if !features.contains(&VcpuFeature::PowerOff) {
+            guest_id_regs::apply(self);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = features;
         Ok(())
     }
 
@@ -426,7 +763,10 @@ impl VcpuAArch64 for GeniezoneVcpu {
     }
 
     fn get_psci_version(&self) -> Result<PsciVersion> {
-        Ok(PSCI_0_2)
+        // GZVM implements PSCI 1.1 (qemu-gzvm sets psci_version = PSCI_VERSION_1_1 under
+        // GZVM). The FDT advertises the backward-compatible `arm,psci-1.0` +
+        // `arm,psci-0.2` compatibles through psci_compatible().
+        Ok(PSCI_1_1)
     }
 
     fn get_max_hw_bps(&self) -> Result<usize> {
@@ -570,7 +910,11 @@ impl Hypervisor for Geniezone {
             HypervisorCap::UserMemory => true,
             HypervisorCap::ArmPmuV3 => false,
             HypervisorCap::ImmediateExit => true,
-            HypervisorCap::StaticSwiotlbAllocationRequired => true,
+            // GenieZone is not a protected VM: guest RAM is mapped directly into the
+            // host (see GeniezoneVm::new), so there is no bounce pool to reserve and
+            // simplefb can live at its fixed MMIO address instead of the end of RAM
+            // (cf. qemu-gzvm, which has no swiotlb for GZVM).
+            HypervisorCap::StaticSwiotlbAllocationRequired => false,
             HypervisorCap::HypervisorInitializedBootContext => false,
             HypervisorCap::S390UserSigp | HypervisorCap::TscDeadlineTimer => false,
         }
@@ -631,6 +975,7 @@ impl GeniezoneVm {
                 MemoryRegionPurpose::ProtectedFirmwareRegion => GZVM_USER_MEM_REGION_PROTECT_FW,
                 MemoryRegionPurpose::ReservedMemory => GZVM_USER_MEM_REGION_GUEST_MEM,
                 MemoryRegionPurpose::SharedFramebuffer => GZVM_USER_MEM_REGION_GUEST_MEM,
+                MemoryRegionPurpose::PciBootFramebuffer => GZVM_USER_MEM_REGION_GUEST_MEM,
                 MemoryRegionPurpose::StaticSwiotlbRegion => GZVM_USER_MEM_REGION_STATIC_SWIOTLB,
             };
             // SAFETY:
@@ -1244,8 +1589,14 @@ impl Vcpu for GeniezoneVcpu {
             }
             GZVM_EXIT_INTERNAL_ERROR => Ok(VcpuExit::InternalError),
             GZVM_EXIT_SHUTDOWN => Ok(VcpuExit::Shutdown(Ok(()))),
-            GZVM_EXIT_UNKNOWN => panic!("unknown gzvm exit reason\n"),
-            r => panic!("unknown gzvm exit reason: {}", r),
+            GZVM_EXIT_UNKNOWN => {
+                error!("unknown gzvm exit reason (GZVM_EXIT_UNKNOWN)");
+                Err(Error::new(EINVAL))
+            }
+            r => {
+                error!("unknown gzvm exit reason: {}", r);
+                Err(Error::new(EINVAL))
+            }
         }
     }
 
