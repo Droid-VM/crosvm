@@ -84,14 +84,27 @@ use crate::PSCI_1_1;
 impl Geniezone {
     /// Get the size of guest physical addresses (IPA) in bits.
     pub fn get_guest_phys_addr_bits(&self) -> u8 {
-        // SAFETY:
-        // Safe because we know self is a real geniezone fd
-        match unsafe { ioctl_with_val(self, GZVM_CHECK_EXTENSION, GZVM_CAP_ARM_VM_IPA_SIZE.into()) }
-        {
-            // Default physical address size is 40 bits if the extension is not supported.
-            ret if ret <= 0 => 40,
-            ipa => ipa as u8,
-        }
+        ipa_bits(self)
+    }
+}
+
+/// The IPA size in bits, asked of a GZVM device or VM fd.
+///
+/// Unlike KVM, GZVM_CHECK_EXTENSION takes a pointer to the capability, returns 0 when it knows it
+/// and writes the value back through the pointer. Passing the capability by value fails with
+/// EFAULT.
+fn ipa_bits(fd: &dyn AsRawDescriptor) -> u8 {
+    // The size to assume when the extension is not supported.
+    const DEFAULT_IPA_BITS: u8 = 40;
+    let mut cap: u64 = GZVM_CAP_ARM_VM_IPA_SIZE.into();
+    // SAFETY:
+    // Safe because the kernel reads and writes one u64 through the pointer, which outlives the
+    // call, and we check the return value.
+    let ret = unsafe { ioctl_with_mut_ref(fd, GZVM_CHECK_EXTENSION, &mut cap) };
+    match u8::try_from(cap) {
+        // 32 to 52 bits are what the architecture can describe; an untouched capability is not.
+        Ok(bits) if ret == 0 && (32..=52).contains(&bits) => bits,
+        _ => DEFAULT_IPA_BITS,
     }
 }
 
@@ -211,17 +224,7 @@ impl GeniezoneVcpu {
     /// `gzvm_vm_ioctl(GZVM_CHECK_EXTENSION, GZVM_CAP_ARM_VM_IPA_SIZE)`).
     #[cfg(target_arch = "aarch64")]
     fn guest_phys_addr_bits(&self) -> u8 {
-        // SAFETY: `self.vm` is a GZVM VM fd; the ioctl only reads a capability value.
-        match unsafe {
-            ioctl_with_val(
-                &self.vm,
-                GZVM_CHECK_EXTENSION,
-                GZVM_CAP_ARM_VM_IPA_SIZE.into(),
-            )
-        } {
-            ret if ret <= 0 => 40,
-            ipa => ipa as u8,
-        }
+        ipa_bits(&self.vm)
     }
 
     fn set_one_geniezone_reg_u64(
