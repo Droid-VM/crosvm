@@ -2466,6 +2466,9 @@ fn run_gz(
         }
     }
 
+    // GenieZone never reports the guest's EOI, so nothing re-asserts a line that is still high.
+    devices::virtio::set_intx_retrigger(true);
+
     // qemu-gzvm withdrew VIRTIO_RING_F_EVENT_IDX under GZVM because the index-based kick /
     // notification handshakes are not reliable across GZ's stage-2 (see qemu commit a77e3a93f;
     // multi-vCPU guests hang). `base_features` is process-global, so turn it off before any
