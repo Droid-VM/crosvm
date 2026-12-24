@@ -22,6 +22,12 @@
 //! [QEMU's pflash implementation]: https://github.com/qemu/qemu/blob/master/hw/block/pflash_cfi01.c
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::bail;
 use base::error;
@@ -48,6 +54,144 @@ const COMMAND_READ_ARRAY: u8 = 0xff;
 
 const STATUS_READY: u8 = 0x80;
 
+const DEFAULT_QUIET_SYNC_DELAY: Duration = Duration::from_millis(200);
+const DEFAULT_MAX_DIRTY_AGE: Duration = Duration::from_secs(1);
+
+struct SyncState {
+    dirty: bool,
+    first_dirty: Option<Instant>,
+    last_dirty: Option<Instant>,
+    stop: bool,
+}
+
+struct PflashSyncer {
+    state: Arc<(Mutex<SyncState>, Condvar)>,
+    sync_fn: Arc<dyn Fn() + Send + Sync>,
+    worker: Option<thread::JoinHandle<()>>,
+    quiet_delay: Duration,
+    max_delay: Duration,
+}
+
+impl PflashSyncer {
+    fn new(
+        sync_fn: Arc<dyn Fn() + Send + Sync>,
+        quiet_delay: Duration,
+        max_delay: Duration,
+    ) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(SyncState {
+                    dirty: false,
+                    first_dirty: None,
+                    last_dirty: None,
+                    stop: false,
+                }),
+                Condvar::new(),
+            )),
+            sync_fn,
+            worker: None,
+            quiet_delay,
+            max_delay,
+        }
+    }
+
+    fn ensure_worker(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let sync_fn = Arc::clone(&self.sync_fn);
+        let quiet_delay = self.quiet_delay;
+        let max_delay = self.max_delay;
+        match thread::Builder::new()
+            .name("pflash_sync".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*state;
+                let mut guard = lock.lock().unwrap();
+                loop {
+                    while !guard.dirty && !guard.stop {
+                        guard = cvar.wait(guard).unwrap();
+                    }
+                    if guard.stop {
+                        let need_sync = guard.dirty;
+                        guard.dirty = false;
+                        guard.first_dirty = None;
+                        guard.last_dirty = None;
+                        drop(guard);
+                        if need_sync {
+                            sync_fn();
+                        }
+                        break;
+                    }
+                    let now = Instant::now();
+                    let quiet_deadline = guard
+                        .last_dirty
+                        .map(|t| t + quiet_delay)
+                        .unwrap_or(now);
+                    let max_deadline = guard
+                        .first_dirty
+                        .map(|t| t + max_delay)
+                        .unwrap_or(now);
+                    let deadline = quiet_deadline.min(max_deadline);
+                    if now < deadline {
+                        let (next, _) = cvar.wait_timeout(guard, deadline - now).unwrap();
+                        guard = next;
+                        continue;
+                    }
+                    guard.dirty = false;
+                    guard.first_dirty = None;
+                    guard.last_dirty = None;
+                    drop(guard);
+                    sync_fn();
+                    guard = lock.lock().unwrap();
+                }
+            }) {
+            Ok(handle) => self.worker = Some(handle),
+            Err(e) => {
+                error!("failed to spawn pflash sync thread, syncing inline: {}", e);
+                (self.sync_fn)();
+            }
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.ensure_worker();
+        let (lock, cvar) = &*self.state;
+        let now = Instant::now();
+        let mut guard = lock.lock().unwrap();
+        guard.dirty = true;
+        guard.first_dirty.get_or_insert(now);
+        guard.last_dirty = Some(now);
+        cvar.notify_one();
+    }
+
+    fn flush_and_stop(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            {
+                let (lock, cvar) = &*self.state;
+                let mut guard = lock.lock().unwrap();
+                guard.stop = true;
+                cvar.notify_one();
+            }
+            let _ = handle.join();
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            guard.stop = false;
+        } else {
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            let need_sync = guard.dirty;
+            guard.dirty = false;
+            guard.first_dirty = None;
+            guard.last_dirty = None;
+            drop(guard);
+            if need_sync {
+                (self.sync_fn)();
+            }
+        }
+    }
+}
+
 fn pflash_parameters_default_block_size() -> u32 {
     // 4K
     4 * (1 << 10)
@@ -60,7 +204,7 @@ pub struct PflashParameters {
     pub block_size: u32,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 enum State {
     ReadArray,
     ReadStatus,
@@ -82,10 +226,43 @@ pub struct Pflash {
 
     state: State,
     status: u8,
+    syncer: PflashSyncer,
 }
 
 impl Pflash {
     pub fn new(image: Box<dyn DiskFile>, block_size: u32) -> anyhow::Result<Pflash> {
+        let sync_image = Mutex::new(image.try_clone()?);
+        let sync_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            #[cfg(unix)]
+            {
+                let guard = sync_image.lock().unwrap();
+                for fd in guard.as_raw_descriptors() {
+                    // SAFETY: fd is borrowed from sync_image for the duration of fdatasync.
+                    if unsafe { libc::fdatasync(fd) } != 0 {
+                        error!(
+                            "failed to fdatasync pflash: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                }
+            }
+        });
+        Self::new_with_sync(
+            image,
+            block_size,
+            sync_fn,
+            DEFAULT_QUIET_SYNC_DELAY,
+            DEFAULT_MAX_DIRTY_AGE,
+        )
+    }
+
+    fn new_with_sync(
+        image: Box<dyn DiskFile>,
+        block_size: u32,
+        sync_fn: Arc<dyn Fn() + Send + Sync>,
+        quiet_delay: Duration,
+        max_delay: Duration,
+    ) -> anyhow::Result<Pflash> {
         if !block_size.is_power_of_two() {
             bail!("Block size {} is not a power of 2", block_size);
         }
@@ -104,6 +281,7 @@ impl Pflash {
             block_size,
             state: State::ReadArray,
             status: STATUS_READY,
+            syncer: PflashSyncer::new(sync_fn, quiet_delay, max_delay),
         })
     }
 
@@ -111,6 +289,12 @@ impl Pflash {
         for (index, value) in data.iter_mut().enumerate() {
             *value = if index % 2 == 0 { self.status } else { 0 };
         }
+    }
+}
+
+impl Drop for Pflash {
+    fn drop(&mut self) {
+        self.syncer.flush_and_stop();
     }
 }
 
@@ -181,7 +365,10 @@ impl BusDevice for Pflash {
                     return;
                 }
                 let byte_count = (u64::from(command) + 1) * 4;
-                if start_offset + byte_count > self.image_size {
+                if start_offset
+                    .checked_add(byte_count)
+                    .map_or(true, |end| end > self.image_size)
+                {
                     error!(
                         "pflash buffered write at offset {} with size {} exceeds image size {}",
                         start_offset, byte_count, self.image_size
@@ -198,7 +385,12 @@ impl BusDevice for Pflash {
                 next_offset,
                 remaining,
             } => {
-                if offset != next_offset || data.len() as u64 > remaining {
+                if offset != next_offset
+                    || data.len() as u64 > remaining
+                    || offset
+                        .checked_add(data.len() as u64)
+                        .map_or(true, |end| end > self.image_size)
+                {
                     error!(
                         "invalid pflash buffered write at offset {} with size {}; expected offset {} with at most {} bytes remaining",
                         offset,
@@ -236,6 +428,8 @@ impl BusDevice for Pflash {
                         "pflash buffered write confirm data {}, wanted {}",
                         command, COMMAND_BLOCK_ERASE_CONFIRM
                     );
+                } else {
+                    self.syncer.mark_dirty();
                 }
             }
             State::Write(expected_offset) => {
@@ -246,15 +440,10 @@ impl BusDevice for Pflash {
                     error!("pflash received write for offset {} that doesn't match offset from WRITE_BYTE command {}", offset, expected_offset);
                     return;
                 }
-                if offset >= self.image_size {
-                    error!(
-                        "pflash offset {} greater than image size {}",
-                        offset, self.image_size
-                    );
-                    return;
-                }
-
-                if offset + data.len() as u64 > self.image_size {
+                if offset
+                    .checked_add(data.len() as u64)
+                    .map_or(true, |end| end > self.image_size)
+                {
                     error!(
                         "pflash write at offset {} with size {} exceeds image size {}",
                         offset,
@@ -269,6 +458,8 @@ impl BusDevice for Pflash {
                     offset,
                 ) {
                     error!("failed to write to pflash: {}", e);
+                } else {
+                    self.syncer.mark_dirty();
                 }
             }
             State::BlockErase(expected_offset) => {
@@ -283,17 +474,20 @@ impl BusDevice for Pflash {
                     error!("pflash offset {} for BLOCK_ERASE_CONFIRM command does not match the one for BLOCK_ERASE {}", offset, expected_offset);
                     return;
                 }
-                if offset >= self.image_size {
-                    error!(
-                        "pflash block erase attempt offset {} beyond image size {}",
-                        offset, self.image_size
-                    );
-                    return;
-                }
                 if offset % self.block_size as u64 != 0 {
                     error!(
                         "pflash block erase offset {} not on block boundary with block size {}",
                         offset, self.block_size
+                    );
+                    return;
+                }
+                if offset
+                    .checked_add(self.block_size as u64)
+                    .map_or(true, |end| end > self.image_size)
+                {
+                    error!(
+                        "pflash block erase attempt offset {} beyond image size {}",
+                        offset, self.image_size
                     );
                     return;
                 }
@@ -303,6 +497,8 @@ impl BusDevice for Pflash {
                     offset,
                 ) {
                     error!("pflash failed to erase block: {}", e);
+                } else {
+                    self.syncer.mark_dirty();
                 }
             }
             _ => {
@@ -347,16 +543,7 @@ impl Suspendable for Pflash {
     }
 
     fn sleep(&mut self) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        for fd in self.image.as_raw_descriptors() {
-            // SAFETY: fd is borrowed from self.image for the duration of fsync.
-            if unsafe { libc::fsync(fd) } != 0 {
-                error!(
-                    "failed to fsync pflash on sleep: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-        }
+        self.syncer.flush_and_stop();
         Ok(())
     }
 
@@ -432,7 +619,9 @@ mod tests {
         assert_eq!(want, got);
 
         // And when we recreate the device.
-        let mut pflash = new(pflash.image);
+        let cloned = pflash.image.try_clone().unwrap();
+        drop(pflash);
+        let mut pflash = new(cloned);
         pflash.read(off(offset), &mut got);
         assert_eq!(want, got);
 
@@ -611,5 +800,137 @@ mod tests {
 
         let new_size = pflash.image.get_len().unwrap();
         assert_eq!(new_size, IMAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn write_straddling_and_overflow_rejected() {
+        let mut pflash = new(empty_image());
+        let tail = (IMAGE_SIZE - 2) as u64;
+        pflash.write(off(tail), &[COMMAND_WRITE_BYTE]);
+        pflash.write(off(tail), &[1, 2, 3, 4]);
+        assert_eq!(pflash.image.get_len().unwrap(), IMAGE_SIZE as u64);
+        let mut got = [0u8; 2];
+        pflash.read(off(tail), &mut got);
+        assert_eq!(got, [0xff, 0xff]);
+
+        // Overflowing offset must not panic or grow the image.
+        let overflow = u64::MAX - 1;
+        pflash.write(off(overflow), &[COMMAND_WRITE_BYTE]);
+        pflash.write(off(overflow), &[1, 2, 3, 4]);
+        assert_eq!(pflash.image.get_len().unwrap(), IMAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn buffered_program_overflow_and_boundary_rejected() {
+        let mut pflash = new(empty_image());
+        // Overflowing start_offset + byte_count.
+        let overflow = u64::MAX - 2;
+        pflash.write(off(overflow), &[COMMAND_BUFFERED_PROGRAM]);
+        pflash.write(off(overflow), &[1]);
+        assert_eq!(pflash.state, State::ReadArray);
+
+        // Straddling the end of image.
+        let near_end = (IMAGE_SIZE - 4) as u64;
+        pflash.write(off(near_end), &[COMMAND_BUFFERED_PROGRAM]);
+        pflash.write(off(near_end), &[1]); // 8 bytes > 4 bytes remaining
+        assert_eq!(pflash.state, State::ReadArray);
+        assert_eq!(pflash.image.get_len().unwrap(), IMAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn block_erase_past_end_and_overflow_rejected() {
+        let mut pflash = new(empty_image());
+        let past_end = IMAGE_SIZE as u64;
+        pflash.write(off(past_end), &[COMMAND_BLOCK_ERASE]);
+        pflash.write(off(past_end), &[COMMAND_BLOCK_ERASE_CONFIRM]);
+        assert_eq!(pflash.image.get_len().unwrap(), IMAGE_SIZE as u64);
+
+        let aligned_overflow = u64::MAX - (BLOCK_SIZE as u64 - 1);
+        pflash.write(off(aligned_overflow), &[COMMAND_BLOCK_ERASE]);
+        pflash.write(off(aligned_overflow), &[COMMAND_BLOCK_ERASE_CONFIRM]);
+        assert_eq!(pflash.image.get_len().unwrap(), IMAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn coalesced_sync_on_burst_writes() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&syncs);
+        let mut pflash = Pflash::new_with_sync(
+            empty_image(),
+            BLOCK_SIZE,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+
+        for i in 0..2048u32 {
+            let offset = (i as u64 * 4) % (IMAGE_SIZE as u64);
+            pflash.write(off(offset), &[COMMAND_WRITE_BYTE]);
+            pflash.write(off(offset), &i.to_le_bytes());
+        }
+        // Burst writes must be coalesced instead of syncing 2048 times inline.
+        let during = syncs.load(Ordering::SeqCst);
+        assert!(during < 20, "expected coalesced syncs during burst, got {}", during);
+
+        // After writes go quiet, background sync must flush.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while syncs.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let after_quiet = syncs.load(Ordering::SeqCst);
+        assert!(after_quiet >= 1 && after_quiet < 20, "unexpected sync count {}", after_quiet);
+    }
+
+    #[test]
+    fn drop_flushes_dirty_and_idle_never_syncs() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        // 1. No writes -> 0 syncs even across sleep and drop.
+        let idle_syncs = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&idle_syncs);
+        {
+            let mut pflash = Pflash::new_with_sync(
+                empty_image(),
+                BLOCK_SIZE,
+                Arc::new(move || {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                }),
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let mut buf = [0u8; 4];
+            pflash.read(off(0), &mut buf);
+            thread::sleep(Duration::from_millis(50));
+            pflash.sleep().unwrap();
+        }
+        assert_eq!(idle_syncs.load(Ordering::SeqCst), 0);
+
+        // 2. Single write followed immediately by drop -> flushed synchronously in Drop.
+        let drop_syncs = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&drop_syncs);
+        {
+            let mut pflash = Pflash::new_with_sync(
+                empty_image(),
+                BLOCK_SIZE,
+                Arc::new(move || {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                }),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            pflash.write(off(0), &[COMMAND_WRITE_BYTE]);
+            pflash.write(off(0), &[1, 2, 3, 4]);
+            assert_eq!(drop_syncs.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(drop_syncs.load(Ordering::SeqCst), 1);
     }
 }
