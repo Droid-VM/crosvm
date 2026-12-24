@@ -1637,7 +1637,17 @@ impl Vcpu for GeniezoneVcpu {
             GZVM_EXIT_MMIO => Ok(VcpuExit::Mmio),
             GZVM_EXIT_IRQ => Ok(VcpuExit::IrqWindowOpen),
             GZVM_EXIT_HVC => Ok(VcpuExit::Hypercall),
-            GZVM_EXIT_EXCEPTION => Err(Error::new(EINVAL)),
+            GZVM_EXIT_EXCEPTION => {
+                // SAFETY:
+                // Safe because the exit_reason (which comes from the kernel) told us which
+                // union field to use.
+                let exception = unsafe { run.__bindgen_anon_1.exception };
+                error!(
+                    "vcpu {}: gzvm exception {:#x}, error code {:#x}",
+                    self.id, exception.exception, exception.error_code
+                );
+                Err(Error::new(EINVAL))
+            }
             GZVM_EXIT_DEBUG => Ok(VcpuExit::Debug),
             GZVM_EXIT_FAIL_ENTRY => {
                 // SAFETY:
@@ -1667,7 +1677,22 @@ impl Vcpu for GeniezoneVcpu {
                     }
                 }
             }
-            GZVM_EXIT_INTERNAL_ERROR => Ok(VcpuExit::InternalError),
+            GZVM_EXIT_INTERNAL_ERROR => {
+                // SAFETY:
+                // Safe because the exit_reason (which comes from the kernel) told us which
+                // union field to use.
+                let internal = unsafe { run.__bindgen_anon_1.internal };
+                let ndata = (internal.ndata as usize).min(internal.data.len());
+                // One known cause: GenieZone does not forward accesses to unmapped addresses
+                // above the start of RAM, it ends the vCPU like this instead.
+                error!(
+                    "vcpu {}: gzvm internal error, suberror {:#x}, data {:x?}",
+                    self.id,
+                    internal.suberror,
+                    &internal.data[..ndata]
+                );
+                Ok(VcpuExit::InternalError)
+            }
             GZVM_EXIT_SHUTDOWN => Ok(VcpuExit::Shutdown(Ok(()))),
             GZVM_EXIT_UNKNOWN => {
                 error!("unknown gzvm exit reason (GZVM_EXIT_UNKNOWN)");
