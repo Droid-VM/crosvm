@@ -1420,9 +1420,16 @@ mod tests {
 
         // Check snd_data.chmap_info
         assert_eq!(res.snd_data.chmap_info.len(), 11);
-        let expected_hda_fn_nid = [0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 2];
+        // Every layout of one device before the next device, outputs before inputs.
+        let expected_hda_fn_nid = [0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 1];
         // Check hda_fn_nid (PCM Device number)
         for (i, chmap_info) in res.snd_data.chmap_info.iter().enumerate() {
+            let direction = if i < 9 { VIRTIO_SND_D_OUTPUT } else { VIRTIO_SND_D_INPUT };
+            assert_eq!(
+                chmap_info.direction, direction,
+                "chmap_info index {} incorrect direction",
+                i
+            );
             assert_eq!(
                 chmap_info.hdr.hda_fn_nid.to_native(),
                 expected_hda_fn_nid[i],
