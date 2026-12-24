@@ -402,6 +402,9 @@ pub const STYLUS_PRESSURE_MAX: u32 = 4095;
 pub const STYLUS_DISTANCE_MAX: u32 = 255;
 pub const STYLUS_TILT_MAX: i32 = 90;
 pub const STYLUS_TILT_PER_RADIAN: u32 = 57;
+/// Units per millimetre of the pen's position. Its real size is not known; this is a screen of 160
+/// dots per inch. libinput ignores a pen without it ("missing tablet capabilities: resolution").
+pub const STYLUS_POSITION_PER_MM: u32 = 6;
 
 /// Instantiates a VirtioInputConfig object with the default configuration for a pen over one
 /// output, as evdev describes a pen tablet (Linux's wacom and hid-multitouch pens, libinput's
@@ -458,8 +461,10 @@ fn default_stylus_absinfo(width: u32, height: u32) -> BTreeMap<u16, virtio_input
     let tilt = virtio_input_absinfo::new(-STYLUS_TILT_MAX as u32, STYLUS_TILT_MAX as u32, 0, 0)
         .with_res(STYLUS_TILT_PER_RADIAN);
     let mut absinfo: BTreeMap<u16, virtio_input_absinfo> = BTreeMap::new();
-    absinfo.insert(ABS_X, virtio_input_absinfo::new(0, width, 0, 0));
-    absinfo.insert(ABS_Y, virtio_input_absinfo::new(0, height, 0, 0));
+    let position =
+        |max| virtio_input_absinfo::new(0, max, 0, 0).with_res(STYLUS_POSITION_PER_MM);
+    absinfo.insert(ABS_X, position(width));
+    absinfo.insert(ABS_Y, position(height));
     absinfo.insert(
         ABS_PRESSURE,
         virtio_input_absinfo::new(0, STYLUS_PRESSURE_MAX, 0, 0),
@@ -767,6 +772,19 @@ fn default_rotary_events() -> BTreeMap<u16, virtio_input_bitmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // libinput drops a pen whose position or tilt has no resolution.
+    #[test]
+    fn stylus_axes_have_resolutions() {
+        let axes = new_stylus_config(0, 1280, 720, None).axis_info;
+        for (code, max) in [(ABS_X, 1280), (ABS_Y, 720)] {
+            assert_eq!(u32::from(axes[&code].max), max);
+            assert_ne!(u32::from(axes[&code].res), 0);
+        }
+        for code in [ABS_TILT_X, ABS_TILT_Y] {
+            assert_ne!(u32::from(axes[&code].res), 0);
+        }
+    }
 
     #[test]
     fn test_new_switches_config() {
