@@ -20,9 +20,17 @@
 
 use std::fs;
 use std::io::Write;
+use std::time::Instant;
 
 use base::info;
 use base::warn;
+
+use crate::gunyah_boot::run_iterative_defrag;
+use crate::gunyah_boot::DefragStopReason;
+use crate::gunyah_boot::DEFRAG_COMPACT_SETTLE;
+use crate::gunyah_boot::DEFRAG_MAX_DURATION;
+use crate::gunyah_boot::DEFRAG_MAX_ROUNDS;
+use crate::gunyah_boot::DEFRAG_NEED_SMALL_THRESHOLD;
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -34,6 +42,8 @@ const COMPACT_INTERVAL: usize = 4; // compact every N batches (256 MB)
 /// Maximum size of a single LEND ioctl – keeps kcalloc at ~512 KB.
 pub const LEND_CHUNK_SIZE: u64 = 256 * 1024 * 1024; // 256 MB
 
+#[allow(dead_code)]
+const MADV_REMOVE: i32 = 9;
 #[allow(dead_code)]
 const MADV_POPULATE_WRITE: i32 = 23;
 #[allow(dead_code)]
@@ -77,6 +87,57 @@ fn write_file(path: &str, value: &str) -> bool {
 
 fn trigger_compact() {
     write_file("/proc/sys/vm/compact_memory", "1\n");
+}
+
+fn trigger_drop_caches_and_compact() {
+    let _ = write_file("/proc/sys/vm/drop_caches", "3\n");
+    trigger_compact();
+}
+
+/// Release a fragmented 2 MiB chunk's backing pages back to the kernel buddy
+/// allocator so `compact_memory` can coalesce them into order-9 folios.
+///
+/// Guest memory is backed by a `memfd` (`MAP_SHARED` shmem), where `MADV_DONTNEED`
+/// is a no-op; `MADV_REMOVE` punches a hole in the underlying shmem file and
+/// immediately frees the pages. Falls back to `MADV_DONTNEED` for anonymous mappings.
+///
+/// # Safety
+/// `ptr` must point to a valid 2 MiB-aligned writable mapping of at least `THP_SIZE` bytes
+/// containing zero-initialized (pre-payload) memory.
+unsafe fn release_2mb_chunk(ptr: *mut u8) {
+    let ret = libc::madvise(ptr as *mut libc::c_void, THP_SIZE as usize, MADV_REMOVE);
+    if ret != 0 {
+        let _ = libc::madvise(
+            ptr as *mut libc::c_void,
+            THP_SIZE as usize,
+            libc::MADV_DONTNEED,
+        );
+    }
+}
+
+/// Populate a 2 MiB chunk with `MADV_HUGEPAGE` and attempt `MADV_COLLAPSE`.
+///
+/// # Safety
+/// `ptr` must point to a valid 2 MiB-aligned writable mapping of at least `THP_SIZE` bytes.
+unsafe fn retry_2mb_chunk(ptr: *mut u8) -> bool {
+    let _ = libc::madvise(
+        ptr as *mut libc::c_void,
+        THP_SIZE as usize,
+        libc::MADV_HUGEPAGE,
+    );
+    let pop_ret = libc::madvise(
+        ptr as *mut libc::c_void,
+        THP_SIZE as usize,
+        MADV_POPULATE_WRITE,
+    );
+    if pop_ret != 0 {
+        let npages = THP_SIZE / 4096;
+        for i in 0..npages {
+            let p = ptr.add((i * 4096) as usize);
+            std::ptr::write_volatile(p, std::ptr::read_volatile(p));
+        }
+    }
+    libc::madvise(ptr as *mut libc::c_void, THP_SIZE as usize, MADV_COLLAPSE) == 0
 }
 
 /// Read `pool_avail` from `gh_hugepage_reserve`'s `refill_stat` if loaded.
@@ -246,7 +307,7 @@ pub unsafe fn prepare_lend_region(host_addr: *mut u8, size: u64) -> LendPrepResu
     {
         info!("GH: Phase 3: cascading MADV_COLLAPSE (2MB -> 64KB) ...");
 
-        for level in COLLAPSE_LEVELS {
+        for (level_idx, level) in COLLAPSE_LEVELS.iter().enumerate() {
             let csize = level.size;
             let corder = level.order;
             if corder < 9 && pool_cap_2mb.is_some() {
@@ -290,6 +351,72 @@ pub unsafe fn prepare_lend_region(host_addr: *mut u8, size: u64) -> LendPrepResu
                 "GH:   {} pass 0: {} OK, {} skipped, {} failed (err={})",
                 level.name, collapsed, skipped, failed, last_err
             );
+
+            // After the 2 MiB pass: if too many 2 MiB chunks stayed fragmented
+            // (`need_small > 288`), iteratively release those fragmented chunks,
+            // drop caches + compact, and retry 2 MiB collapse within a strict 10s
+            // budget. Never refuse startup if `need_small` still exceeds 288.
+            if level_idx == 0 {
+                let total_thp = (size / THP_SIZE) as usize;
+                let units_per_thp = (THP_SIZE / MAP_UNIT) as usize;
+                let mut need_small_2mb = vec![false; total_thp];
+                for ci in 0..total_thp {
+                    let base = ci * units_per_thp;
+                    need_small_2mb[ci] = !(0..units_per_thp).all(|u| order_map[base + u] >= 9);
+                }
+                let initial_small = need_small_2mb.iter().filter(|&&s| s).count();
+                if initial_small > DEFRAG_NEED_SMALL_THRESHOLD {
+                    let defrag_start = Instant::now();
+                    let outcome = run_iterative_defrag(
+                        &mut need_small_2mb,
+                        num_chunks,
+                        DEFRAG_NEED_SMALL_THRESHOLD,
+                        DEFRAG_MAX_ROUNDS,
+                        DEFRAG_MAX_DURATION,
+                        |ci| {
+                            let ptr = host_addr.add((ci as u64 * THP_SIZE) as usize);
+                            release_2mb_chunk(ptr);
+                        },
+                        |remaining| {
+                            trigger_drop_caches_and_compact();
+                            let settle = remaining.min(DEFRAG_COMPACT_SETTLE);
+                            if !settle.is_zero() {
+                                std::thread::sleep(settle);
+                            }
+                        },
+                        |ci| {
+                            let ptr = host_addr.add((ci as u64 * THP_SIZE) as usize);
+                            retry_2mb_chunk(ptr)
+                        },
+                        || defrag_start.elapsed(),
+                    );
+                    for (ci, &still_small) in need_small_2mb.iter().enumerate().take(num_chunks) {
+                        if !still_small {
+                            let base = ci * units_per_thp;
+                            for u in 0..units_per_thp {
+                                order_map[base + u] = 9;
+                            }
+                        }
+                    }
+                    let elapsed_ms = defrag_start.elapsed().as_millis();
+                    let reason = match outcome.stop_reason {
+                        DefragStopReason::AlreadyBelowThreshold => "already <= threshold",
+                        DefragStopReason::ReachedThreshold => "reached <= 288",
+                        DefragStopReason::NoProgress => "no progress",
+                        DefragStopReason::MaxRounds => "max rounds",
+                        DefragStopReason::TimeBudgetExhausted => "10s time budget",
+                    };
+                    info!(
+                        "GH:   2MB iterative defrag: need_small {} -> {} in {} round(s) \
+                         ({}, {} ms; continuing boot regardless of threshold)",
+                        outcome.initial_need_small,
+                        outcome.final_need_small,
+                        outcome.rounds,
+                        reason,
+                        elapsed_ms,
+                    );
+                }
+            }
         }
 
         // Summary

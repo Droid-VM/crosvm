@@ -13,6 +13,8 @@ pub mod caps;
     feature = "gunyah"
 ))]
 pub mod gunyah;
+#[cfg(unix)]
+pub mod gunyah_boot;
 #[cfg(all(windows, feature = "haxm"))]
 pub mod haxm;
 #[cfg(any(target_os = "android", target_os = "linux"))]

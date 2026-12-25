@@ -1411,67 +1411,101 @@ impl GunyahVm {
 /// the point where it jumps, which is the last thing it does.
 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 fn watch_shim(mem: GuestMemory, handoff: GuestAddress) {
+    use std::io::Write;
+    use std::time::Instant;
+
     use crate::gunyah::shim_abi as abi;
+    use crate::gunyah_boot::format_shim_failure;
+    use crate::gunyah_boot::poll_shim_handoff;
+    use crate::gunyah_boot::ShimOutcome;
+    use crate::gunyah_boot::SHIM_WATCH_POLL_INTERVAL;
+    use crate::gunyah_boot::SHIM_WATCH_TIMEOUT;
+
+    debug_assert_eq!(abi::SHIM_STATUS_JUMPING, crate::gunyah_boot::WATCH_STATUS_JUMPING);
+    debug_assert_eq!(abi::SHIM_STATUS_ERROR, crate::gunyah_boot::WATCH_STATUS_ERROR);
 
     std::thread::Builder::new()
         .name("gh_shim_watch".into())
         .spawn(move || {
-            let status_at = handoff.unchecked_add(core::mem::offset_of!(abi::ShimHandoff, status) as u64);
-            let error_at = handoff.unchecked_add(core::mem::offset_of!(abi::ShimHandoff, error) as u64);
+            let status_at =
+                handoff.unchecked_add(core::mem::offset_of!(abi::ShimHandoff, status) as u64);
+            let error_at =
+                handoff.unchecked_add(core::mem::offset_of!(abi::ShimHandoff, error) as u64);
             let probe_at =
                 handoff.unchecked_add(core::mem::offset_of!(abi::ShimHandoff, exec_probe) as u64);
-            let msg_at = handoff.unchecked_add(core::mem::offset_of!(abi::ShimHandoff, msg) as u64);
-            let mut last = 0u64;
-            // Ten seconds is far longer than the shim's own timeouts; past that it is not slow,
-            // it is not running, and the thread has nothing left to add.
-            for _ in 0..1000 {
+            let msg_at =
+                handoff.unchecked_add(core::mem::offset_of!(abi::ShimHandoff, msg) as u64);
+            let started = Instant::now();
+
+            let outcome = poll_shim_handoff(
+                SHIM_WATCH_TIMEOUT,
+                SHIM_WATCH_POLL_INTERVAL,
                 // Volatile: this is a poll of memory another CPU is writing, and the read has to
                 // happen every time round rather than once.
-                let status: u64 = mem.read_obj_from_addr_volatile(status_at).unwrap_or(0);
-                if status != last {
-                    last = status;
-                    match status {
-                        abi::SHIM_STATUS_RUNNING => base::info!("GH-SHIM: shim is running"),
-                        abi::SHIM_STATUS_ACCEPTED => {
-                            let probe: u64 = mem.read_obj_from_addr(probe_at).unwrap_or(0);
-                            if probe != 0 {
-                                base::info!(
-                                    "GH-SHIM: window accepted; the guest executed out of it and \
-                                     got {} (42 means yes)",
-                                    probe
-                                );
-                            } else {
-                                base::info!("GH-SHIM: window accepted");
-                            }
-                        }
-                        abi::SHIM_STATUS_DT_DONE => base::info!("GH-SHIM: /memory now names the window"),
-                        abi::SHIM_STATUS_JUMPING => {
-                            base::info!("GH-SHIM: handing over to the payload");
-                            return;
-                        }
-                        s if s & abi::SHIM_STATUS_ERROR != 0 => {
-                            let mut msg = [0u8; 256];
-                            let _ = mem.read_exact_at_addr(&mut msg, msg_at);
-                            let end = msg.iter().position(|&c| c == 0).unwrap_or(msg.len());
-                            let error: u64 = mem.read_obj_from_addr(error_at).unwrap_or(0);
-                            base::error!(
-                                "GH-SHIM: gave up: {} (error {:#x})",
-                                String::from_utf8_lossy(&msg[..end]),
-                                error,
+                || mem.read_obj_from_addr_volatile(status_at).unwrap_or(0),
+                || mem.read_obj_from_addr(error_at).unwrap_or(0),
+                || {
+                    let mut msg = [0u8; 256];
+                    let _ = mem.read_exact_at_addr(&mut msg, msg_at);
+                    let end = msg.iter().position(|&c| c == 0).unwrap_or(msg.len());
+                    String::from_utf8_lossy(&msg[..end]).into_owned()
+                },
+                |status| match status {
+                    abi::SHIM_STATUS_RUNNING => base::info!("GH-SHIM: shim is running"),
+                    abi::SHIM_STATUS_ACCEPTED => {
+                        let probe: u64 = mem.read_obj_from_addr(probe_at).unwrap_or(0);
+                        if probe != 0 {
+                            base::info!(
+                                "GH-SHIM: window accepted; the guest executed out of it and \
+                                 got {} (42 means yes)",
+                                probe
                             );
-                            return;
+                        } else {
+                            base::info!("GH-SHIM: window accepted");
                         }
-                        other => base::info!("GH-SHIM: status {:#x}", other),
+                    }
+                    abi::SHIM_STATUS_DT_DONE => {
+                        base::info!("GH-SHIM: /memory now names the window")
+                    }
+                    abi::SHIM_STATUS_JUMPING => {
+                        base::info!("GH-SHIM: handing over to the payload")
+                    }
+                    other => base::info!("GH-SHIM: status {:#x}", other),
+                },
+                || started.elapsed(),
+                std::thread::sleep,
+            );
+
+            match &outcome {
+                ShimOutcome::HandedOver => return,
+                ShimOutcome::GaveUp { error, msg } => {
+                    base::error!("GH-SHIM: gave up: {} (error {:#x})", msg, error);
+                }
+                ShimOutcome::TimedOut { last_status } => {
+                    if *last_status == 0 {
+                        base::error!(
+                            "GH-SHIM: nothing was written to the handoff page in ten seconds -- \
+                             the shim never ran, or never found it"
+                        );
+                    } else {
+                        base::error!(
+                            "GH-SHIM: handoff did not reach jumping within ten seconds \
+                             (last status {:#x})",
+                            last_status
+                        );
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            if last == 0 {
-                base::error!(
-                    "GH-SHIM: nothing was written to the handoff page in ten seconds -- the shim \
-                     never ran, or never found it"
-                );
+
+            if let Some(fatal_line) = format_shim_failure(&outcome) {
+                base::error!("{}", fatal_line);
+                eprintln!("{}", fatal_line);
+                let _ = std::io::stderr().flush();
             }
+            // Fast-fail exit: vCPU 0 is parked in WFI inside the wedged shim and will never
+            // wake up; exiting non-zero closes the Gunyah VM fd immediately so the VM does
+            // not stay stuck in a black-screen "running" state.
+            std::process::exit(1);
         })
         .map(|_| ())
         .unwrap_or_else(|e| base::warn!("GH-SHIM: could not watch the handoff page: {}", e));
