@@ -2921,12 +2921,12 @@ impl VirtioGpu {
             fb.staging[off..total].fill(0);
         }
 
-        // Fast FNV-1a dirty check (step by 16 bytes for speed on 1080p+ frames).
+        // FNV-1a dirty check, eight bytes at a time for speed on 1080p+ frames. It has to cover
+        // every pixel: what it skips stays stale on the screen until something else changes.
         let mut hash: u64 = 0xcbf29ce484222325;
-        for chunk in fb.staging.chunks(16) {
+        for chunk in fb.staging.chunks(8) {
             let mut word = [0u8; 8];
-            let n = chunk.len().min(8);
-            word[..n].copy_from_slice(&chunk[..n]);
+            word[..chunk.len()].copy_from_slice(chunk);
             hash ^= u64::from_le_bytes(word);
             hash = hash.wrapping_mul(0x100000001b3);
         }
