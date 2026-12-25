@@ -2978,7 +2978,15 @@ mod tests {
 
     // Writes to images whose clusters internal snapshots share, against a model of the contents.
     // qemu-img makes, restores and deletes the snapshots and judges the result.
-    fn write_beside_snapshots(options: &str, size: usize, compressed: bool, backing: bool) {
+    // With `killed` the image is not closed, as when a VM is ended at once: what was written since
+    // the last flush may be lost, but nothing else.
+    fn write_beside_snapshots(
+        options: &str,
+        size: usize,
+        compressed: bool,
+        backing: bool,
+        killed: bool,
+    ) {
         if qemu_img(&["--version"]).is_none() {
             eprintln!("qemu-img is not here: writing beside snapshots was not tested");
             return;
@@ -3018,8 +3026,17 @@ mod tests {
             QcowFile::from(file, test_params()).unwrap()
         };
         let check = |snapshots: &[(String, Vec<u8>)], model: &[u8]| {
-            // Fails for errors as well as for leaked clusters.
-            qemu_img(&["check", "-q", "-f", "qcow2", &image]);
+            let result = std::process::Command::new("qemu-img")
+                .args(["check", "-f", "qcow2", &image])
+                .output()
+                .unwrap();
+            // 3: no errors, but leaked clusters.
+            let code = result.status.code();
+            assert!(
+                code == Some(0) || killed && code == Some(3),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
             qemu_img(&["convert", "-f", "qcow2", "-O", "raw", &image, &out]);
             assert!(std::fs::read(&out).unwrap() == model, "contents");
             for (name, contents) in snapshots {
@@ -3081,21 +3098,27 @@ mod tests {
                     assert!(data == model[from..from + data.len()], "reading back");
                 }
             }
-            drop(qcow);
+            if killed {
+                std::mem::forget(qcow);
+                qemu_img(&["convert", "-f", "qcow2", "-O", "raw", &image, &out]);
+                model = std::fs::read(&out).unwrap();
+            } else {
+                drop(qcow);
+            }
             check(&snapshots, &model);
         }
     }
 
     #[test]
     fn writes_beside_snapshots() {
-        write_beside_snapshots("cluster_size=64k", 5 << 20, false, false);
+        write_beside_snapshots("cluster_size=64k", 5 << 20, false, false, false);
     }
 
     #[test]
     fn writes_beside_snapshots_many_l2_tables() {
         // An L2 table of 128 entries covers 128 KiB: far more tables than the cache holds.
-        write_beside_snapshots("cluster_size=1k", 12 << 20, false, false);
-        write_beside_snapshots("cluster_size=4k", 40 << 20, false, false);
+        write_beside_snapshots("cluster_size=1k", 12 << 20, false, false, false);
+        write_beside_snapshots("cluster_size=4k", 40 << 20, false, false, false);
     }
 
     #[test]
@@ -3122,13 +3145,20 @@ mod tests {
 
     #[test]
     fn writes_beside_snapshots_compressed() {
-        write_beside_snapshots("cluster_size=64k", 5 << 20, true, false);
-        write_beside_snapshots("cluster_size=4k,compression_type=zstd", 5 << 20, true, false);
+        write_beside_snapshots("cluster_size=64k", 5 << 20, true, false, false);
+        write_beside_snapshots("cluster_size=4k,compression_type=zstd", 5 << 20, true, false, false);
+    }
+
+    #[test]
+    fn writes_beside_snapshots_killed() {
+        write_beside_snapshots("cluster_size=64k", 5 << 20, false, false, true);
+        write_beside_snapshots("cluster_size=1k", 5 << 20, true, false, true);
+        write_beside_snapshots("cluster_size=4k", 5 << 20, false, true, true);
     }
 
     #[test]
     fn writes_beside_snapshots_with_backing() {
-        write_beside_snapshots("cluster_size=64k", 5 << 20, false, true);
+        write_beside_snapshots("cluster_size=64k", 5 << 20, false, true, false);
     }
 
     #[test]
