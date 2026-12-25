@@ -2218,17 +2218,12 @@ fn setup_vm_components(cfg: &Config) -> Result<VmComponents> {
         no_rtc: cfg.no_rtc,
         smbios: cfg.smbios.clone(),
         simplefb: cfg.simplefb.as_ref().map(|s| arch::SimplefbParams {
-            gpu_boot_in_bar: {
-                #[cfg(feature = "gpu")]
-                {
-                    s.gpu_boot_display && !cfg.virtio_mmio_gpu
-                        && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping)
-                }
-                #[cfg(not(feature = "gpu"))]
-                {
-                    false
-                }
-            },
+            // Gunyah already registers SharedFramebuffer as a SHARE'd memparcel at its RAM GPA
+            // before GH_VM_START; aliasing the same physical pages onto GPU BAR2 tail via
+            // GHSM_SHARE_BLOB causes Gunyah RM to fail guest page faults on the RAM GPA with
+            // -EINVAL (-22) (DroidVM#152). Keep SharedFramebuffer mapped once at its RAM GPA;
+            // virtio-gpu still presents it on the scanout when s.gpu_boot_display is set.
+            gpu_boot_in_bar: false,
             width: s.width,
             height: s.height,
             format: s.format.clone(),

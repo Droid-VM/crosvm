@@ -14,6 +14,7 @@ use libc::ENOTSUP;
 use libc::ENOTTY;
 use snapshot::AnySnapshot;
 use vm_memory::GuestAddress;
+use vm_memory::GuestMemory;
 use vm_memory::MemoryRegionPurpose;
 
 use super::GunyahVcpu;
@@ -51,6 +52,26 @@ fn fdt_create_shm_device(
     mem_node.set_prop("base", guest_addr.offset())
 }
 
+/// Reject queuing a post-start `GHSM_SHARE_BLOB` boot framebuffer when `guest_mem`
+/// already contains a pre-start `SharedFramebuffer` memparcel. Re-sharing the same
+/// physical pages onto a second GPA (such as GPU BAR2 tail) causes Gunyah RM to
+/// reject guest faults on the original RAM GPA with `-EINVAL` (-22) (DroidVM#152).
+fn validate_boot_framebuffer_target(guest_mem: &GuestMemory, address: GuestAddress) -> Result<()> {
+    if let Some(region) = guest_mem
+        .regions()
+        .find(|region| region.options.purpose == MemoryRegionPurpose::SharedFramebuffer)
+    {
+        error!(
+            "GH-SHIM: refusing to queue boot framebuffer at {:#x} while SharedFramebuffer \
+             is already mapped at {:#x} (double-SHARE causes -EINVAL page fault)",
+            address.offset(),
+            region.guest_addr.offset(),
+        );
+        return Err(Error::new(libc::EINVAL));
+    }
+    Ok(())
+}
+
 impl VmAArch64 for GunyahVm {
     fn set_boot_framebuffer(
         &self,
@@ -60,6 +81,7 @@ impl VmAArch64 for GunyahVm {
         if !self.hv_cfg.protection_type.shares_guest_ram() {
             return Err(Error::new(libc::ENOSYS));
         }
+        validate_boot_framebuffer_target(&self.guest_mem, address)?;
         self.boot_framebuffer.lock().replace((address, mapping));
         Ok(())
     }
@@ -471,5 +493,50 @@ impl VcpuAArch64 for GunyahVcpu {
 
     fn hypervisor_specific_restore(&self, _data: AnySnapshot) -> anyhow::Result<()> {
         unimplemented!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vm_memory::MemoryRegionOptions;
+
+    use super::*;
+
+    #[test]
+    fn boot_framebuffer_rejected_when_shared_framebuffer_exists() {
+        let mem = GuestMemory::new_with_options(&[
+            (
+                GuestAddress(0x8000_0000),
+                0x4000,
+                MemoryRegionOptions::new(),
+            ),
+            (
+                GuestAddress(0x1_6b80_0000),
+                0x4000,
+                MemoryRegionOptions::new().purpose(MemoryRegionPurpose::SharedFramebuffer),
+            ),
+        ])
+        .unwrap();
+
+        let alias_err = validate_boot_framebuffer_target(&mem, GuestAddress(0x2_ff80_0000))
+            .expect_err("aliasing SharedFramebuffer onto GPU BAR2 must be rejected");
+        assert_eq!(alias_err.errno(), libc::EINVAL);
+
+        let same_err = validate_boot_framebuffer_target(&mem, GuestAddress(0x1_6b80_0000))
+            .expect_err("re-sharing SharedFramebuffer at its own GPA must be rejected");
+        assert_eq!(same_err.errno(), libc::EINVAL);
+    }
+
+    #[test]
+    fn boot_framebuffer_allowed_without_shared_framebuffer() {
+        let mem = GuestMemory::new_with_options(&[(
+            GuestAddress(0x8000_0000),
+            0x4000,
+            MemoryRegionOptions::new().purpose(MemoryRegionPurpose::SharedGuestRam),
+        )])
+        .unwrap();
+
+        validate_boot_framebuffer_target(&mem, GuestAddress(0x2_ff80_0000))
+            .expect("boot framebuffer without SharedFramebuffer is allowed");
     }
 }

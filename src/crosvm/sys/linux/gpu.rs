@@ -95,7 +95,7 @@ pub fn get_gpu_cache_info<'a>(
 pub fn create_gpu_device(
     cfg: &Config,
     guest_memory: &vm_memory::GuestMemory,
-    gunyah: bool,
+    _gunyah: bool,
     exit_evt_wrtube: &SendTube,
     gpu_control_tube: Tube,
     resource_bridges: Vec<Tube>,
@@ -370,11 +370,10 @@ pub fn create_gpu_device(
         let region = guest_memory.regions()
             .find(|region| region.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer)
             .context("missing GPU boot framebuffer")?;
-        if gunyah && cfg.protection_type.shares_guest_ram()
-            && cfg.gpu_parameters.as_ref().is_some_and(|gpu| !gpu.fixed_blob_mapping)
-        {
-            dev.reserve_boot_framebuffer_bar_tail(region.size);
-        }
+        // Do not reserve GPU BAR2 tail for SharedFramebuffer under Gunyah: SharedFramebuffer
+        // is already SHARE'd at its RAM GPA and double-sharing its physical pages into BAR2
+        // causes -EINVAL (-22) guest page faults (DroidVM#152). Still bind the RAM GPA to
+        // virtio-gpu so gpu-boot-display presents firmware frames until first SET_SCANOUT.
         if gpu_has_exporter {
             dev.set_boot_framebuffer(
                 guest_memory.clone(), region.guest_addr, fb.width, fb.height,

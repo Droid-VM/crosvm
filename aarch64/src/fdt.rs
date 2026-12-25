@@ -1614,4 +1614,37 @@ mod tests {
         let gic = fdt.get_node("/intc").unwrap();
         assert!(gic.get_prop::<()>("ranges").is_none());
     }
+
+    #[test]
+    fn simplefb_node_without_pci_bar_omits_pci_framebuffer_prop() {
+        let mut fdt = Fdt::new(&[]);
+        let cfg = SimplefbDtConfig {
+            addr: 0x1_6b80_0000,
+            size: 0x80_0000,
+            pci_bar: None,
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: "a8b8g8r8".to_string(),
+        };
+        create_simplefb_node(&mut fdt, &cfg, true).unwrap();
+
+        let fb = fdt.get_node("/framebuffer@16b800000").unwrap();
+        assert_eq!(
+            fb.get_prop::<String>("compatible").unwrap(),
+            "simple-framebuffer"
+        );
+        assert_eq!(
+            fb.get_prop::<Vec<u64>>("reg").unwrap(),
+            vec![0x1_6b80_0000, 0x80_0000]
+        );
+        assert!(
+            fb.get_prop::<u64>("droidvm,pci-framebuffer").is_none(),
+            "RAM-backed SharedFramebuffer must not advertise droidvm,pci-framebuffer"
+        );
+        assert_eq!(
+            fb.get_prop::<u32>("memory-region").unwrap(),
+            PHANDLE_SIMPLEFB_RESERVED
+        );
+    }
 }
