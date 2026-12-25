@@ -241,6 +241,9 @@ async fn process_pcm_ctrl(
 /// for a guest that has stopped recording, or is no longer there at all.
 struct Starvation {
     periods: u64,
+    /// How many of `periods` a started stream left unfed. Only these can be made up for by
+    /// dropping what arrives late: a guest owes nothing for the time before it started.
+    owed: u64,
     since: Option<Instant>,
     parked: bool,
     /// Whether the endpoint wants taking or letting go, to be acted on at the top of the next
@@ -256,6 +259,7 @@ impl Starvation {
     fn new() -> Self {
         Starvation {
             periods: 0,
+            owed: 0,
             since: None,
             parked: false,
             pending: None,
@@ -269,12 +273,17 @@ impl Starvation {
     /// A period went by with nothing from the guest.
     fn starved(&mut self, card_index: usize, direction: &str) {
         self.unfed(card_index, direction, "is running with nothing queued");
+        self.owed += 1;
     }
 
     /// A period went by with the stream prepared or stopped. Nothing can come until the guest
     /// starts it, so it parks as an unfed one does: a guest's audio engine prepares a capture
     /// stream it may never start, and the endpoint used to stay open the whole while -- the
     /// phone's microphone recording from boot for a guest that had captured nothing.
+    ///
+    /// It is not owed, though. Counted as such, it had the first periods of a new stream
+    /// completed unplayed, all at once -- the whole of the guest's buffer when that is short. Linux
+    /// then finds its pointer where it was, sees no progress, and fails the stream with EIO.
     fn paused(&mut self, card_index: usize, direction: &str) {
         self.unfed(card_index, direction, "is prepared or stopped");
     }
@@ -314,6 +323,7 @@ impl Starvation {
             self.periods
         );
         self.periods = 0;
+        self.owed = 0;
         if self.parked {
             self.parked = false;
             self.pending = Some(false);
@@ -614,7 +624,7 @@ async fn pcm_worker_loop(
                         // good. So what is already queued behind this period, up to what was
                         // owed, is completed unplayed. One that came on its own after a gap is
                         // a guest starting again, and is played.
-                        let mut owed = starvation.periods;
+                        let mut owed = starvation.owed;
                         while owed > 0 {
                             let Ok(Some(next)) = desc_receiver.try_next() else {
                                 break;
@@ -630,11 +640,11 @@ async fn pcm_worker_loop(
                             desc_chain = next;
                             owed -= 1;
                         }
-                        if owed < starvation.periods {
+                        if owed < starvation.owed {
                             warn!(
                                 "[Card {}] playback: {} late periods dropped to keep the stream on time",
                                 card_index,
-                                starvation.periods - owed
+                                starvation.owed - owed
                             );
                         }
                         starvation.fed(card_index, "playback");
@@ -1223,6 +1233,24 @@ mod tests {
 
     use super::*;
     use crate::virtio::snd::common_backend::notify_reset_signal;
+
+    #[test]
+    fn only_a_started_stream_owes_periods() {
+        let mut starvation = Starvation::new();
+        for _ in 0..8 {
+            starvation.paused(0, "playback");
+        }
+        assert_eq!((starvation.periods, starvation.owed), (8, 0));
+        assert!(starvation.starving());
+
+        starvation.starved(0, "playback");
+        starvation.starved(0, "playback");
+        assert_eq!((starvation.periods, starvation.owed), (10, 2));
+
+        starvation.fed(0, "playback");
+        assert_eq!((starvation.periods, starvation.owed), (0, 0));
+        assert!(!starvation.starving());
+    }
 
     #[test]
     fn test_handle_ctrl_tube_reset_signal() {

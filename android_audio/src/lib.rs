@@ -959,17 +959,40 @@ impl AudioStream {
     ) -> Result<Self, BoxError> {
         let frame_size = format.sample_bytes() * num_channels;
 
-        let stream_ptr = open_aaudio_stream(&open)?;
-        // SAFETY:
-        // Interfacing with the AAudio C API. Assumes correct linking
-        // and `stream_ptr` pointers are valid and properly initialized.
-        let aaudio_buffer_size = unsafe { AAudioStream_getBufferSizeInFrames(stream_ptr) } as usize;
+        let stream_ptr = match open_aaudio_stream(&open) {
+            Ok(stream_ptr) => stream_ptr,
+            // A microphone that is not to be had -- the app was not given the permission, or
+            // another app holds it -- is one that is not there yet: record silence and keep
+            // asking, as for one that goes away later. Refusing the stream instead would also
+            // take the microphone of a remote viewer from the guest, which arrives through it.
+            Err(e)
+                if matches!(direction, AndroidAudioStreamDirection::Input)
+                    && aaudio_format(format).is_some() =>
+            {
+                warn!("host microphone is not available ({e}); recording silence until it is");
+                std::ptr::null_mut()
+            }
+            Err(e) => return Err(e),
+        };
+        let connected = !stream_ptr.is_null();
+        let aaudio_buffer_size = if connected {
+            // SAFETY:
+            // Interfacing with the AAudio C API. Assumes correct linking
+            // and `stream_ptr` pointers are valid and properly initialized.
+            unsafe { AAudioStream_getBufferSizeInFrames(stream_ptr) as usize }
+        } else {
+            0
+        };
         let buffer = vec![0; buffer_size * frame_size].into_boxed_slice();
         let stream = AAudioStreamPtr {
             stream_ptr,
             open,
-            retry_at: Instant::now(),
-            reported_lost: false,
+            retry_at: if connected {
+                Instant::now()
+            } else {
+                Instant::now() + RECONNECT_INTERVAL
+            },
+            reported_lost: !connected,
             idle: false,
             consecutive_stalls: 0,
         };
