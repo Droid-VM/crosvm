@@ -512,6 +512,25 @@ pub struct ReturnDescriptor {
 }
 
 #[cfg(test)]
+mod pool_driver_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_driver_without_the_pools_misses_them() {
+        let linux = 1u64 << VIRTIO_GPU_F_VIRGL
+            | 1 << VIRTIO_GPU_F_EDID
+            | 1 << VIRTIO_GPU_F_RESOURCE_UUID
+            | 1 << VIRTIO_GPU_F_RESOURCE_BLOB
+            | 1 << VIRTIO_GPU_F_CONTEXT_INIT;
+        let droidvm = linux | 1 << VIRTIO_GPU_F_CREATE_GUEST_HANDLE;
+        assert!(driver_misses_pools(droidvm, linux));
+        assert!(!driver_misses_pools(droidvm, droidvm));
+        // Without the offer there is no telling, so nothing changes.
+        assert!(!driver_misses_pools(linux, linux));
+    }
+}
+
+#[cfg(test)]
 mod fence_reset_tests {
     use super::*;
     use crate::virtio::descriptor_utils::create_descriptor_chain;
@@ -1410,6 +1429,18 @@ struct WorkerSnapshot {
 
 struct WorkerActivateRequest {
     resources: GpuActivationResources,
+    hide_venus: bool,
+}
+
+/// Whether the guest's driver does not know about blobs in a pool that was shared at boot.
+///
+/// The answer to RESOURCE_MAP_BLOB for such a blob is an offset into the pool
+/// (VIRTIO_GPU_MAP_INFO_POOL). Linux's own driver does not look at that and lets the program map
+/// the BAR, where nothing is: the first access is a SIGBUS. DroidVM's driver takes
+/// VIRTIO_GPU_F_CREATE_GUEST_HANDLE, which Linux's doesn't have. Not offered, it says nothing.
+fn driver_misses_pools(offered: u64, acked: u64) -> bool {
+    let known = 1u64 << VIRTIO_GPU_F_CREATE_GUEST_HANDLE;
+    offered & known != 0 && acked & known == 0
 }
 
 enum WorkerRequest {
@@ -1685,6 +1716,7 @@ impl Worker {
 
     fn on_activate(&mut self, request: WorkerActivateRequest) -> anyhow::Result<()> {
         self.state.virtio_gpu.stop_boot_linear_fb();
+        self.state.virtio_gpu.hide_venus(request.hide_venus);
         self.boot_fb_mem = None;
         self.fence_handler_resources
             .lock()
@@ -2266,6 +2298,8 @@ pub struct Gpu {
     /// context.
     gpu_display_wait_descriptor_ctrl_rd: Option<RecvTube>,
     capset_mask: u64,
+    /// What the guest's driver took of `features()`, since the last reset.
+    acked_features: u64,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     gpu_cgroup_path: Option<PathBuf>,
     snapshot_scratch_directory: Option<PathBuf>,
@@ -2527,6 +2561,7 @@ impl Gpu {
             #[cfg(windows)]
             gpu_display_wait_descriptor_ctrl_rd: Some(gpu_display_wait_descriptor_ctrl_rd),
             capset_mask: gpu_parameters.capset_mask,
+            acked_features: 0,
             #[cfg(any(target_os = "android", target_os = "linux"))]
             gpu_cgroup_path: gpu_cgroup_path.cloned(),
             snapshot_scratch_directory: gpu_parameters.snapshot_scratch_path.clone(),
@@ -2777,6 +2812,10 @@ impl Gpu {
                     }
                 }
             }
+            // Venus is the last of those it can be combined with, so the others keep their index.
+            _ if self.hides_venus() && self.capset_mask >> (RUTABAGA_CAPSET_VENUS + 1) == 0 => {
+                (self.capset_mask & !(1 << RUTABAGA_CAPSET_VENUS)).count_ones()
+            }
             _ => self.capset_mask.count_ones(),
         };
 
@@ -2786,6 +2825,13 @@ impl Gpu {
             num_scanouts: Le32::from(self.num_scanouts),
             num_capsets: Le32::from(num_capsets),
         }
+    }
+
+    /// Whether venus is kept from the guest because its driver would crash the programs that use it.
+    fn hides_venus(&self) -> bool {
+        // Set by the memory layout when it makes a pool for venus.
+        std::env::var_os("VENUS_POOL_GPA").is_some()
+            && driver_misses_pools(self.features(), self.acked_features)
     }
 
     /// Send a request to exit the process to VMM.
@@ -2873,7 +2919,7 @@ impl VirtioDevice for Gpu {
     }
 
     fn ack_features(&mut self, value: u64) {
-        let _ = value;
+        self.acked_features |= value;
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
@@ -2926,10 +2972,24 @@ impl VirtioDevice for Gpu {
         let ctrl_queue = SharedQueueReader::new(queues.remove(&0).unwrap());
         let cursor_queue = LocalQueueReader::new(queues.remove(&1).unwrap());
 
+        let hide_venus = self.hides_venus();
+        info!(
+            "gpu: activated with the features {:#x} of {:#x}{}",
+            self.acked_features,
+            self.features(),
+            if hide_venus {
+                "; the driver does not know venus' memory pool, so venus stays hidden (install \
+                 the DroidVM guest additions for 3D)"
+            } else {
+                ""
+            }
+        );
+
         self.worker_request_sender
             .as_ref()
             .context("worker thread missing on activate?")?
             .send(WorkerRequest::Activate(WorkerActivateRequest {
+                hide_venus,
                 resources: GpuActivationResources {
                     mem,
                     interrupt,
@@ -3174,6 +3234,7 @@ impl VirtioDevice for Gpu {
         // re-activates it. Instead, deactivate the worker and drop the guest's resources while
         // keeping the thread + render server alive, so the OS's activate() succeeds and it starts
         // from a clean resource-id space. (Full teardown happens in Drop instead.)
+        self.acked_features = 0;
         if self.worker_thread.is_none() {
             return Ok(());
         }
