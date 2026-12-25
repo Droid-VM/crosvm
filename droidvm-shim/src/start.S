@@ -17,7 +17,7 @@ _start:
 	.globl shim_header
 shim_header:				// +0x08, struct ShimHeader
 	.quad	0x4d534856554d5644		// magic "DVMUVHSM"
-	.word	1				// version
+	.word	2				// version: SHIM_ABI_VERSION; crosvm does not build with another one
 	.word	0				// flags
 	.quad	0				// payload
 	.quad	0				// handoff

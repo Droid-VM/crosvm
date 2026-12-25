@@ -607,6 +607,21 @@ fn get_block_size() -> u64 {
 /// that starts, hangs, and says nothing.
 const SHIM_IMAGE: &[u8] = include_bytes!("../../hypervisor/src/gunyah/shim.bin");
 
+/// The ABI version in the header that a shim was built with.
+const fn shim_image_version(image: &[u8]) -> u32 {
+    let at = hypervisor::gunyah_shim_abi::SHIM_HEADER_OFFSET + 8; // behind the magic
+    u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]])
+}
+
+// shim.bin is no part of the repository, so a build easily takes an old one. The shim refuses the
+// header of another version, and every pseudo-unprotected VM then hangs with a black screen. (It
+// may be empty: that is a build which will never start such a VM.)
+const _: () = assert!(
+    SHIM_IMAGE.is_empty()
+        || shim_image_version(SHIM_IMAGE) == hypervisor::gunyah_shim_abi::SHIM_ABI_VERSION,
+    "hypervisor/src/gunyah/shim.bin has another ABI version than shim_abi.rs: build droidvm-shim again"
+);
+
 /// Copy the shim to the base of the boot region and fill in the two addresses only the host knows.
 ///
 /// Everything else in the shim is position-independent; these two are not, and there is no second
