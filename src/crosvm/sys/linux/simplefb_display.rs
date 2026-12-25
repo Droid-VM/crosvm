@@ -2,6 +2,9 @@
 // Copyright DroidVM contributors
 // Additional permissions apply; see ADDITIONAL-PERMISSIONS in the repository root.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -119,6 +122,39 @@ fn tick_duration(poll_hz: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / poll_hz.max(1) as u64)
 }
 
+/// The running bridge.
+pub struct SimplefbDisplayThread {
+    handle: thread::JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
+impl SimplefbDisplayThread {
+    /// How long a bridge gets to finish the frame it is on.
+    const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Stops the bridge and waits for it, before the process exits: exit() runs the destructors of
+    /// the libraries linked in, and a bridge still presenting through them locks a mutex that is
+    /// gone. That abort replaces crosvm's exit code, so a guest's reset read as a crash and its VM
+    /// stayed down.
+    ///
+    /// The wait is bounded because the frame may be waiting for the host's GPU: a VM that cannot
+    /// exit is worse than one that exits with the wrong code.
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Self::STOP_TIMEOUT;
+        while !self.handle.is_finished() {
+            if Instant::now() >= deadline {
+                warn!("simplefb: the display thread does not stop; exiting without it");
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.handle.join().is_err() {
+            error!("simplefb: the display thread panicked");
+        }
+    }
+}
+
 /// Spawns the bridge.
 ///
 /// `vm_evt_wrtube` is how the thread reports that the exporter it was given could not be opened at
@@ -133,8 +169,10 @@ pub fn start_simplefb_display_thread(
     target: SimplefbDisplayTarget,
     transport_cap: TransportCap,
     vm_evt_wrtube: SendTube,
-) -> Result<thread::JoinHandle<()>> {
-    thread::Builder::new()
+) -> Result<SimplefbDisplayThread> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let handle = thread::Builder::new()
         .name("simplefb_display".into())
         .spawn(move || {
             // Whether handing this exporter a frame it did not ask for is nearly free. It decides
@@ -231,11 +269,13 @@ pub fn start_simplefb_display_thread(
                 &mut display,
                 transport_cap,
                 unconditional_present_is_cheap,
+                &stopped,
             ) {
                 error!("simplefb display thread exited with error: {:?}", e);
             }
         })
-        .context("failed to spawn simplefb display thread")
+        .context("failed to spawn simplefb display thread")?;
+    Ok(SimplefbDisplayThread { handle, stop })
 }
 
 /// The only modifier a udmabuf window over guest pages can honestly claim: the bytes are exactly
@@ -970,6 +1010,7 @@ fn simplefb_display_loop(
     display: &mut GpuDisplay,
     transport_cap: TransportCap,
     unconditional_present_is_cheap: bool,
+    stopped: &AtomicBool,
 ) -> Result<()> {
     let display_params = DisplayParameters::default_with_mode(DisplayMode::Windowed(
         params.width,
@@ -1024,7 +1065,7 @@ fn simplefb_display_loop(
     let mut no_framebuffer: u64 = 0;
     let debug = SimplefbDebug::from_env(unconditional_present_is_cheap);
 
-    loop {
+    while !stopped.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
 
         // Process any pending VNC input events and route to EventDevices.

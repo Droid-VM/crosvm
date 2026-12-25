@@ -15,6 +15,7 @@ use base::AsRawDescriptor;
 use base::EventType;
 use base::RawDescriptor;
 use base::Tube;
+use disk::DiskFile;
 use sync::Mutex;
 use vm_control::UsbControlAttachedDevice;
 use vm_control::UsbControlCommand;
@@ -22,11 +23,17 @@ use vm_control::UsbControlResult;
 use vm_control::USB_CONTROL_MAX_PORTS;
 
 use crate::usb::backend::device::BackendDevice;
+use crate::usb::backend::device::BackendDeviceType;
 use crate::usb::backend::device::DeviceState;
 use crate::usb::backend::error::Error;
 use crate::usb::backend::error::Result;
 use crate::usb::backend::fido_backend::fido_provider::attach_security_key;
+use crate::usb::backend::hid_backend::hid_device::HidInputDevice;
+use crate::usb::backend::hid_backend::HidSource;
 use crate::usb::backend::host_backend::host_backend_device_provider::attach_host_backend_device;
+use crate::usb::backend::storage_backend::storage_device::StorageDevice;
+use crate::usb::backend::storage_backend::MAX_DRIVES;
+use crate::usb::backend::utils::UsbUtilEventHandler;
 use crate::usb::backend::uvc_backend;
 use crate::usb::xhci::usb_hub::UsbHub;
 use crate::usb::xhci::xhci_backend_device::XhciBackendDevice;
@@ -42,7 +49,13 @@ const SOCKET_TIMEOUT_MS: u64 = 2000;
 /// various types of backend devices and connects them to the xhci layer.
 pub enum DeviceProvider {
     // The provider is created but not yet started.
-    Created { control_tube: Mutex<Tube> },
+    Created {
+        control_tube: Mutex<Tube>,
+        // What the emulated keyboard and mouse is fed from; there is none without.
+        input_sources: Mutex<Vec<HidSource>>,
+        // The images in the emulated optical drives; there is no drive without.
+        discs: Mutex<Vec<Box<dyn DiskFile>>>,
+    },
     // The provider is started on an event loop.
     Started { inner: Arc<ProviderInner> },
     // The provider has failed.
@@ -61,8 +74,38 @@ impl DeviceProvider {
 
         let provider = DeviceProvider::Created {
             control_tube: Mutex::new(child_tube),
+            input_sources: Mutex::new(Vec::new()),
+            discs: Mutex::new(Vec::new()),
         };
         Ok((control_tube, provider))
+    }
+
+    /// Gives the controller an emulated keyboard and mouse from the start -- one device for all of
+    /// `sources`, on the first port -- or none, when there are no sources. Only before the
+    /// provider starts.
+    pub fn set_input_sources(&mut self, sources: Vec<HidSource>) -> Result<()> {
+        match self {
+            DeviceProvider::Created { input_sources, .. } => {
+                *input_sources.lock() = sources;
+                Ok(())
+            }
+            _ => Err(Error::BadBackendProviderState),
+        }
+    }
+
+    /// Gives the controller an emulated USB storage device from the start, with an optical drive
+    /// for each of `images`: one device, on one port. Only before the provider starts.
+    pub fn set_discs(&mut self, images: Vec<Box<dyn DiskFile>>) -> Result<()> {
+        if images.len() > MAX_DRIVES {
+            return Err(Error::TooManyDiscs(images.len()));
+        }
+        match self {
+            DeviceProvider::Created { discs, .. } => {
+                *discs.lock() = images;
+                Ok(())
+            }
+            _ => Err(Error::BadBackendProviderState),
+        }
     }
 
     fn start_helper(
@@ -72,7 +115,11 @@ impl DeviceProvider {
         hub: Arc<UsbHub>,
     ) -> Result<()> {
         match mem::replace(self, DeviceProvider::Failed) {
-            DeviceProvider::Created { control_tube } => {
+            DeviceProvider::Created {
+                control_tube,
+                input_sources,
+                discs,
+            } => {
                 let job_queue =
                     AsyncJobQueue::init(&event_loop).map_err(Error::StartAsyncJobQueue)?;
                 let inner = Arc::new(ProviderInner::new(
@@ -90,6 +137,14 @@ impl DeviceProvider {
                         Arc::downgrade(&handler),
                     )
                     .map_err(Error::AddToEventLoop)?;
+                let input_sources = input_sources.into_inner();
+                if !input_sources.is_empty() {
+                    inner.attach_input_device(input_sources)?;
+                }
+                let discs = discs.into_inner();
+                if !discs.is_empty() {
+                    inner.attach_storage_device(discs)?;
+                }
                 // The virtual camera is part of the board rather than a user
                 // attachable device: attach it before the guest boots.
                 if let Err(e) = inner.attach_virtual_camera() {
@@ -126,8 +181,20 @@ impl XhciBackendDeviceProvider for DeviceProvider {
 
     fn keep_rds(&self) -> Vec<RawDescriptor> {
         match self {
-            DeviceProvider::Created { control_tube } => {
-                vec![control_tube.lock().as_raw_descriptor()]
+            DeviceProvider::Created {
+                control_tube,
+                input_sources,
+                discs,
+            } => {
+                let mut rds = vec![control_tube.lock().as_raw_descriptor()];
+                rds.extend(
+                    input_sources
+                        .lock()
+                        .iter()
+                        .map(|source| source.channel.as_raw_descriptor()),
+                );
+                rds.extend(discs.lock().iter().flat_map(|d| d.as_raw_descriptors()));
+                rds
             }
             _ => {
                 error!("Trying to get keepfds when DeviceProvider is not in created state");
@@ -329,6 +396,42 @@ impl ProviderInner {
                 error!("failed to connect device to hub: {}", e);
                 UsbControlResult::NoAvailablePort
             }
+        }
+    }
+
+    /// Plugs in the emulated keyboard and mouse. Unlike the others it is not asked for over the
+    /// control socket: it is part of the VM.
+    fn attach_input_device(&self, sources: Vec<HidSource>) -> Result<()> {
+        let device = HidInputDevice::new(
+            sources,
+            DeviceState::new(self.fail_handle.clone(), self.job_queue.clone()),
+            &self.event_loop,
+        )?;
+        self.attach_emulated_device(BackendDeviceType::HidDevice(device));
+        Ok(())
+    }
+
+    /// Plugs in the emulated optical drives, part of the VM as well.
+    fn attach_storage_device(&self, discs: Vec<Box<dyn DiskFile>>) -> Result<()> {
+        let state = DeviceState::new(self.fail_handle.clone(), self.job_queue.clone());
+        let device = StorageDevice::new(discs, state).map_err(Error::CreateStorageDevice)?;
+        self.attach_emulated_device(BackendDeviceType::StorageDevice(device));
+        Ok(())
+    }
+
+    fn attach_emulated_device(&self, device: BackendDeviceType) {
+        let device = Arc::new(Mutex::new(device));
+        let device_ctx = DeviceContext {
+            event_handler: Arc::new(UsbUtilEventHandler {
+                device: device.clone(),
+            }),
+            device: device.clone(),
+        };
+        match self.usb_hub.connect_backend(device) {
+            Ok(port) => {
+                self.devices.lock().insert(port, device_ctx);
+            }
+            Err(e) => error!("failed to connect an emulated device to the hub: {}", e),
         }
     }
 

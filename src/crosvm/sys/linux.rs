@@ -120,6 +120,10 @@ use devices::BusType;
 use devices::CoIommuDev;
 #[cfg(feature = "usb")]
 use devices::DeviceProvider;
+#[cfg(feature = "usb")]
+use devices::HidSource;
+#[cfg(all(feature = "usb", feature = "vnc"))]
+use devices::HidSourceKind;
 #[cfg(target_arch = "x86_64")]
 use devices::HotPlugBus;
 #[cfg(target_arch = "x86_64")]
@@ -312,11 +316,15 @@ fn vnc_device_idx(screen: DisplayScreen) -> u32 {
 /// Both devices are created here, in device creation, because the guest-facing half of each has to
 /// land in the same device list as everything else the VM gets, and this is the only code path
 /// holding that list. The sink-facing halves travel to whichever display path serves this screen.
+///
+/// With `--usb-input` the guest-facing halves are no devices of their own but two more sources of
+/// the VM's USB keyboard and mouse.
 #[cfg(feature = "vnc")]
 fn create_vnc_binding_input(
     cfg: &Config,
     screen: DisplayScreen,
     devs: &mut Vec<VirtioDeviceStub>,
+    #[cfg(feature = "usb")] usb_input_sources: &mut Vec<HidSource>,
 ) -> DeviceResult<VncBindingInput> {
     let Some(wants_input) = cfg.binding_wants_input(screen) else {
         return Ok(VncBindingInput::default());
@@ -333,6 +341,29 @@ fn create_vnc_binding_input(
     let (tablet_sink, tablet_dev_socket) =
         StreamChannel::pair(BlockingMode::Nonblocking, FramingMode::Byte)
             .context("failed to create socket")?;
+    let (keyboard_sink, keyboard_dev_socket) =
+        StreamChannel::pair(BlockingMode::Nonblocking, FramingMode::Byte)
+            .context("failed to create socket")?;
+    let vnc_input = VncBindingInput {
+        tablet: Some(EventDevice::tablet(tablet_sink)),
+        keyboard: Some(EventDevice::keyboard(keyboard_sink)),
+    };
+
+    #[cfg(feature = "usb")]
+    if cfg.usb_input {
+        let tablet = HidSourceKind::AbsoluteMouse {
+            width: NORMALIZED_ABS_MAX,
+            height: NORMALIZED_ABS_MAX,
+        };
+        usb_input_sources.push(HidSource::new(tablet, tablet_dev_socket));
+        usb_input_sources.push(HidSource::new(HidSourceKind::Keyboard, keyboard_dev_socket));
+        info!(
+            "vnc: screen {} feeds the USB keyboard and mouse",
+            screen.as_str()
+        );
+        return Ok(vnc_input);
+    }
+
     let tablet_name = vnc_tablet_device_name(screen);
     let tablet = virtio::input::new_absolute_mouse(
         idx,
@@ -348,9 +379,6 @@ fn create_vnc_binding_input(
         jail: simple_jail(cfg.jail_config.as_ref(), "input_device")?,
     });
 
-    let (keyboard_sink, keyboard_dev_socket) =
-        StreamChannel::pair(BlockingMode::Nonblocking, FramingMode::Byte)
-            .context("failed to create socket")?;
     let keyboard_name = vnc_keyboard_device_name(screen);
     let keyboard = virtio::input::new_keyboard(
         idx,
@@ -370,10 +398,7 @@ fn create_vnc_binding_input(
         tablet_name,
         keyboard_name
     );
-    Ok(VncBindingInput {
-        tablet: Some(EventDevice::tablet(tablet_sink)),
-        keyboard: Some(EventDevice::keyboard(keyboard_sink)),
-    })
+    Ok(vnc_input)
 }
 
 /// Names for the display-window device set. They are constants and not derived from anything,
@@ -511,6 +536,8 @@ fn create_virtio_devices(
     #[cfg(feature = "gpu")] has_vfio_gfx_device: bool,
     #[cfg(feature = "registered_events")] registered_evt_q: &SendTube,
     #[cfg(feature = "vnc")] simplefb_vnc_input_out: &mut VncBindingInput,
+    // The keyboards and mice that are not virtio devices, with `--usb-input`.
+    #[cfg(feature = "usb")] usb_input_sources: &mut Vec<HidSource>,
 ) -> DeviceResult<Vec<VirtioDeviceStub>> {
     let mut devs = Vec::new();
 
@@ -594,7 +621,13 @@ fn create_virtio_devices(
             // `devs.push` around the call want `&mut devs`, and the argument is evaluated inside
             // the push's borrow.
             #[cfg(feature = "vnc")]
-            let vnc_input = create_vnc_binding_input(cfg, DisplayScreen::Gpu0, &mut devs)?;
+            let vnc_input = create_vnc_binding_input(
+                cfg,
+                DisplayScreen::Gpu0,
+                &mut devs,
+                #[cfg(feature = "usb")]
+                usb_input_sources,
+            )?;
 
             let (gpu_control_host_tube, gpu_control_device_tube) =
                 Tube::pair().context("failed to create gpu tube")?;
@@ -623,7 +656,13 @@ fn create_virtio_devices(
     // other device exists says nothing about whether THIS screen's exporter needs a pointer.
     #[cfg(feature = "vnc")]
     if cfg.simplefb.is_some() {
-        *simplefb_vnc_input_out = create_vnc_binding_input(cfg, DisplayScreen::Simplefb, &mut devs)?;
+        *simplefb_vnc_input_out = create_vnc_binding_input(
+            cfg,
+            DisplayScreen::Simplefb,
+            &mut devs,
+            #[cfg(feature = "usb")]
+            usb_input_sources,
+        )?;
     }
 
     for (_, param) in cfg
@@ -852,6 +891,13 @@ fn create_virtio_devices(
     let mut motion_idx = 0;
     let mut stylus_idx = 0;
     for input in &cfg.virtio_input {
+        #[cfg(feature = "usb")]
+        if cfg.usb_input {
+            if let Some(source) = create_usb_input_source(input)? {
+                usb_input_sources.push(source);
+                continue;
+            }
+        }
         let input_dev = match input {
             InputDeviceOption::Evdev {
                 path,
@@ -1459,7 +1505,7 @@ fn create_devices(
     add_control_tube: &mut impl FnMut(AnyControlTube),
     vm_evt_wrtube: &SendTube,
     iommu_attached_endpoints: &mut BTreeMap<u32, Arc<Mutex<Box<dyn MemoryMapperTrait>>>>,
-    #[cfg(feature = "usb")] usb_provider: DeviceProvider,
+    #[cfg(feature = "usb")] mut usb_provider: DeviceProvider,
     #[cfg(feature = "gpu")] render_server_fd: Option<SafeDescriptor>,
     iova_max_addr: &mut Option<u64>,
     #[cfg(feature = "registered_events")] registered_evt_q: &SendTube,
@@ -1591,6 +1637,8 @@ fn create_devices(
         }
     }
 
+    #[cfg(feature = "usb")]
+    let mut usb_input_sources = Vec::new();
     let stubs = create_virtio_devices(
         cfg,
         vm,
@@ -1609,6 +1657,8 @@ fn create_devices(
         registered_evt_q,
         #[cfg(feature = "vnc")]
         simplefb_vnc_input_out,
+        #[cfg(feature = "usb")]
+        &mut usb_input_sources,
     )?;
 
     // --virtio-mmio-input: the input devices wait for the virtio-mmio block devices, so that the
@@ -1788,6 +1838,20 @@ fn create_devices(
         // Create xhci controller with the same MSI routing channel as other PCI devices.
         let (msi_host_tube, msi_device_tube) = Tube::pair().context("failed to create tube")?;
         add_control_tube(AnyControlTube::IrqTube(msi_host_tube));
+        usb_provider
+            .set_input_sources(usb_input_sources)
+            .context("failed to set up the USB keyboard and mouse")?;
+        let discs = cfg
+            .usb_cdroms
+            .iter()
+            .map(|disc| {
+                disc.open()
+                    .with_context(|| format!("failed to open the disc {}", disc.path.display()))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        usb_provider
+            .set_discs(discs)
+            .context("failed to set up the USB optical drives")?;
         let usb_controller = Box::new(XhciController::new(
             vm.get_memory().clone(),
             Box::new(usb_provider),
@@ -4595,7 +4659,7 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
     // The guest maps it with ioremap_wc(), so it is write-combining: visibility of guest writes to
     // a GPU reader is a real question here, not a formality.
     #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
-    let _simplefb_display_thread = (|| -> Option<std::thread::JoinHandle<()>> {
+    let simplefb_display_thread = (|| -> Option<simplefb_display::SimplefbDisplayThread> {
         let sfb_cfg = cfg.simplefb.as_ref()?;
         // With `gpu-boot-display` the firmware framebuffer is presented through the GPU's own
         // scanout (the boot framebuffer in devices/src/virtio/gpu), which retires the picture for
@@ -5403,6 +5467,11 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         if let Err(e) = handle.join() {
             error!("failed to join vcpu thread: {:?}", e);
         }
+    }
+
+    #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
+    if let Some(thread) = simplefb_display_thread {
+        thread.stop();
     }
 
     // After joining all vcpu threads, unregister the process-wide signal handler.

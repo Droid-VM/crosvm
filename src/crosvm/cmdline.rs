@@ -109,6 +109,8 @@ use crate::crosvm::config::IrqChipKind;
 use crate::crosvm::config::MemOptions;
 use crate::crosvm::config::SimplefbConfig;
 use crate::crosvm::config::TouchDeviceOption;
+#[cfg(feature = "usb")]
+use crate::crosvm::config::UsbCdromOption;
 use crate::crosvm::config::VhostUserFrontendOption;
 use crate::crosvm::config::VhostUserFsOption;
 use crate::crosvm::config::VhostUserOption;
@@ -2663,6 +2665,29 @@ pub struct RunCommand {
     /// (EXPERIMENTAL/FOR DEBUGGING) Use VM firmware, but allow host access to guest memory
     pub unprotected_vm_with_firmware: Option<PathBuf>,
 
+    #[cfg(feature = "usb")]
+    #[argh(option, arg_name = "PATH[,key=value]")]
+    #[serde(default)]
+    #[merge(strategy = append)]
+    /// put a CD or DVD image into an emulated USB optical drive on the xHCI controller, for a guest
+    /// without virtio drivers. Can be given up to 16 times: the drives are the logical units of
+    /// one USB device, on one port.
+    /// Valid keys:
+    ///     path=PATH - Path to the image. Can be specified without
+    ///         the key as the first argument.
+    ///     lock=BOOL - Whether to lock the image, shared with others
+    ///         that only read it. (default: true)
+    pub usb_cdrom: Vec<UsbCdromOption>,
+
+    #[cfg(feature = "usb")]
+    #[argh(switch)]
+    #[serde(skip)] // TODO(b/255223604)
+    #[merge(strategy = overwrite_option)]
+    /// give the guest one emulated USB keyboard and mouse on the xHCI controller in place of its
+    /// virtio keyboards and mice: every --input keyboard, mouse and absolute-mouse and what the
+    /// VNC servers inject are muxed into it, on one port. For a guest without virtio-input
+    /// drivers; the other --input devices stay virtio
+    pub usb_input: Option<bool>,
     #[cfg(all(target_os = "android", feature = "usb"))]
     #[argh(option, arg_name = "ID")]
     #[serde(default)]
@@ -3825,6 +3850,17 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.acpi_tables = cmd.acpi_table;
 
         cfg.usb = !cmd.no_usb.unwrap_or_default();
+        #[cfg(feature = "usb")]
+        {
+            cfg.usb_input = cmd.usb_input.unwrap_or_default();
+            if cfg.usb_input && !cfg.usb {
+                return Err("`usb-input` needs the USB controller `no-usb` takes away".to_string());
+            }
+            cfg.usb_cdroms = cmd.usb_cdrom.into_iter().map(Into::into).collect();
+            if !cfg.usb_cdroms.is_empty() && !cfg.usb {
+                return Err("`usb-cdrom` needs the USB controller `no-usb` takes away".to_string());
+            }
+        }
         cfg.rng = !cmd.no_rng.unwrap_or_default();
 
         #[cfg(feature = "balloon")]
@@ -4132,6 +4168,10 @@ impl TryFrom<RunCommand> for super::config::Config {
                  to reach guest memory (pass --swiotlb N to enable USB)"
             );
             cfg.usb = false;
+            // Virtio devices are what is left to type on.
+            cfg.usb_input = false;
+            // And to read a disc with.
+            cfg.scsis.append(&mut cfg.usb_cdroms);
         }
 
         cfg.battery_config = cmd.battery;
