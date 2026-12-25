@@ -1176,17 +1176,20 @@ impl arch::LinuxArch for AArch64 {
                     .align(2 << 20),
             ));
         } else if components.pci_boot_framebuffer
-            && matches!(components.vm_image, VmImage::Bios(_))
+            && (matches!(components.vm_image, VmImage::Bios(_))
+                || (components.initrd_image.is_none()
+                    && components.extra_kernel_params.is_empty()))
             && hypervisor.check_capability(HypervisorCap::StaticSwiotlbAllocationRequired)
         {
             // Gunyah with a GPU and without simplefb: reserve a 64 MiB SHARE'd linear boot
             // framebuffer aligned to 64 MiB for virtio-gpu PCI BAR4 (covers up to 4K 3840x2400x4
             // = 36.9 MiB). Exposing GOP FrameBufferBase inside virtio-gpu's BAR4 lets Windows
             // dxgkrnl hand POST display ownership directly to the WDDM driver and tear down
-            // BasicDisplay. Only UEFI firmware (VmImage::Bios) uses this handoff; direct Linux
-            // kernel boots (VmImage::Kernel) skip it so pci-host-generic does not collide with
-            // the no-map reserved-memory region. Headless VMs (pci_boot_framebuffer == false)
-            // also skip this allocation.
+            // BasicDisplay. DroidVM passes edk2-gunyah.fd as a positional kernel image with no
+            // initrd or kernel cmdline, so allow both VmImage::Bios and parameter-less kernel
+            // firmware images while direct Linux kernel boots (with --params or --initrd) skip
+            // it so pci-host-generic does not collide with the no-map reserved-memory region.
+            // Headless VMs (pci_boot_framebuffer == false) also skip this allocation.
             const PCI_BOOT_FB_SIZE: u64 = 64 * 1024 * 1024;
             // Must sit at >= 4 GiB so EDK2's FdtPciHostBridgeLib exposes it as PMemAbove4G
             // (PciRootBridgeIo rejects PMemAbove4G.Base < SIZE_4GB and FdtPciHostBridgeLib
@@ -3189,9 +3192,31 @@ mod tests {
     }
 
     #[test]
+    fn guest_memory_layout_allocates_pci_boot_fb_for_kernel_loaded_uefi() {
+        let firmware = std::fs::File::open("/dev/null").unwrap();
+        let components = test_vm_components(VmImage::Kernel(firmware), 4096 << 20);
+        let arch_memory_layout =
+            <AArch64 as arch::LinuxArch>::arch_memory_layout(&components).unwrap();
+        let regions = <AArch64 as arch::LinuxArch>::guest_memory_layout(
+            &components,
+            &arch_memory_layout,
+            &StubGunyahHypervisor,
+        )
+        .unwrap();
+        let fb = regions
+            .iter()
+            .find(|(_, _, opts)| opts.purpose == MemoryRegionPurpose::PciBootFramebuffer)
+            .expect("Kernel-loaded UEFI firmware (no initrd/params) must allocate PciBootFramebuffer");
+        assert_eq!(fb.1, 64 << 20);
+        assert!(fb.0.offset() >= (1u64 << 32));
+        assert_eq!(fb.0.offset() % (64 << 20), 0);
+    }
+
+    #[test]
     fn guest_memory_layout_skips_pci_boot_fb_for_direct_kernel() {
         let kernel = std::fs::File::open("/dev/null").unwrap();
-        let components = test_vm_components(VmImage::Kernel(kernel), 4096 << 20);
+        let mut components = test_vm_components(VmImage::Kernel(kernel), 4096 << 20);
+        components.extra_kernel_params.push("console=ttyS0".to_string());
         let arch_memory_layout =
             <AArch64 as arch::LinuxArch>::arch_memory_layout(&components).unwrap();
         let regions = <AArch64 as arch::LinuxArch>::guest_memory_layout(
@@ -3204,7 +3229,7 @@ mod tests {
             regions
                 .iter()
                 .all(|(_, _, opts)| opts.purpose != MemoryRegionPurpose::PciBootFramebuffer),
-            "VmImage::Kernel must not allocate PciBootFramebuffer"
+            "Direct Linux kernel boot (with --params) must not allocate PciBootFramebuffer"
         );
     }
 }
