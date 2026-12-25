@@ -176,7 +176,7 @@ impl Interrupt {
         Interrupt {
             inner: Arc::new(InterruptInner {
                 interrupt_status: AtomicUsize::new(0),
-                async_intr_status: false,
+                async_intr_status: super::intx_retrigger(),
                 transport: Transport::Pci {
                     pci: TransportPci {
                         irq_evt_lvl,
@@ -228,7 +228,7 @@ impl Interrupt {
         Interrupt {
             inner: Arc::new(InterruptInner {
                 interrupt_status: AtomicUsize::new(snapshot.interrupt_status),
-                async_intr_status: false,
+                async_intr_status: super::intx_retrigger(),
                 transport: Transport::Pci {
                     pci: TransportPci {
                         irq_evt_lvl,

@@ -2481,12 +2481,19 @@ fn create_guest_memory(
 #[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
 const GENIEZONE_DEFAULT_MBI_SPIS: u32 = 64;
 
+/// The largest GPU BAR on GenieZone. The PCI window has one place for a naturally aligned BAR of this
+/// size, and room for the other devices around it.
+#[cfg(all(target_arch = "aarch64", feature = "geniezone", feature = "gpu"))]
+const GENIEZONE_MAX_GPU_BAR: u64 = 256 << 20;
+
 #[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
 fn run_gz(
     device_path: Option<&Path>,
-    cfg: Config,
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))] mut cfg: Config,
     mut components: VmComponents,
 ) -> Result<ExitState> {
+    use aarch64::AARCH64_GENIEZONE_PCI_MEM_BASE;
+    use aarch64::AARCH64_GENIEZONE_PCI_MEM_SIZE;
     use devices::GeniezoneKernelIrqChip;
     use hypervisor::geniezone::Geniezone;
     use hypervisor::geniezone::GeniezoneVcpu;
@@ -2502,6 +2509,29 @@ fn run_gz(
             components.mbi_spis
         );
     }
+
+    // All PCI memory has to be below the start of RAM (see AARCH64_GENIEZONE_PCI_MEM_BASE). An
+    // explicit --pci mem= is respected.
+    if components.pci_config.mem.is_none() {
+        components.pci_config.mem = Some(arch::MemoryRegionConfig {
+            start: AARCH64_GENIEZONE_PCI_MEM_BASE,
+            size: Some(AARCH64_GENIEZONE_PCI_MEM_SIZE),
+        });
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = cfg.gpu_parameters.as_mut() {
+            if gpu.pci_bar_size > GENIEZONE_MAX_GPU_BAR {
+                base::info!(
+                    "GenieZone: GPU BAR of {:#x} bytes does not fit below RAM, using {:#x}",
+                    gpu.pci_bar_size,
+                    GENIEZONE_MAX_GPU_BAR
+                );
+                gpu.pci_bar_size = GENIEZONE_MAX_GPU_BAR;
+            }
+        }
+    }
+
+    // GenieZone never reports the guest's EOI, so nothing re-asserts a line that is still high.
+    devices::virtio::set_intx_retrigger(true);
 
     // qemu-gzvm withdrew VIRTIO_RING_F_EVENT_IDX under GZVM because the index-based kick /
     // notification handshakes are not reliable across GZ's stage-2 (see qemu commit a77e3a93f;

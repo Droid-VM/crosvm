@@ -84,14 +84,27 @@ use crate::PSCI_1_1;
 impl Geniezone {
     /// Get the size of guest physical addresses (IPA) in bits.
     pub fn get_guest_phys_addr_bits(&self) -> u8 {
-        // SAFETY:
-        // Safe because we know self is a real geniezone fd
-        match unsafe { ioctl_with_val(self, GZVM_CHECK_EXTENSION, GZVM_CAP_ARM_VM_IPA_SIZE.into()) }
-        {
-            // Default physical address size is 40 bits if the extension is not supported.
-            ret if ret <= 0 => 40,
-            ipa => ipa as u8,
-        }
+        ipa_bits(self)
+    }
+}
+
+/// The IPA size in bits, asked of a GZVM device or VM fd.
+///
+/// Unlike KVM, GZVM_CHECK_EXTENSION takes a pointer to the capability, returns 0 when it knows it
+/// and writes the value back through the pointer. Passing the capability by value fails with
+/// EFAULT.
+fn ipa_bits(fd: &dyn AsRawDescriptor) -> u8 {
+    // The size to assume when the extension is not supported.
+    const DEFAULT_IPA_BITS: u8 = 40;
+    let mut cap: u64 = GZVM_CAP_ARM_VM_IPA_SIZE.into();
+    // SAFETY:
+    // Safe because the kernel reads and writes one u64 through the pointer, which outlives the
+    // call, and we check the return value.
+    let ret = unsafe { ioctl_with_mut_ref(fd, GZVM_CHECK_EXTENSION, &mut cap) };
+    match u8::try_from(cap) {
+        // 32 to 52 bits are what the architecture can describe; an untouched capability is not.
+        Ok(bits) if ret == 0 && (32..=52).contains(&bits) => bits,
+        _ => DEFAULT_IPA_BITS,
     }
 }
 
@@ -211,17 +224,7 @@ impl GeniezoneVcpu {
     /// `gzvm_vm_ioctl(GZVM_CHECK_EXTENSION, GZVM_CAP_ARM_VM_IPA_SIZE)`).
     #[cfg(target_arch = "aarch64")]
     fn guest_phys_addr_bits(&self) -> u8 {
-        // SAFETY: `self.vm` is a GZVM VM fd; the ioctl only reads a capability value.
-        match unsafe {
-            ioctl_with_val(
-                &self.vm,
-                GZVM_CHECK_EXTENSION,
-                GZVM_CAP_ARM_VM_IPA_SIZE.into(),
-            )
-        } {
-            ret if ret <= 0 => 40,
-            ipa => ipa as u8,
-        }
+        ipa_bits(&self.vm)
     }
 
     fn set_one_geniezone_reg_u64(
@@ -1492,6 +1495,75 @@ pub struct GeniezoneVcpu {
     run_mmap: Arc<MemoryMapping>,
 }
 
+/// The MMIO exit in a vCPU's run structure.
+type MmioExit = gzvm_vcpu_run__bindgen_ty_1__bindgen_ty_1;
+
+/// Whether an interrupted GZVM_RUN that found `before` in the run structure left a new MMIO exit
+/// there, rather than the one we have already handled.
+///
+/// A read that repeats the previous read, down to what the buffer holds, is taken for the old one
+/// and gets the previous answer. A write that a kernel ioeventfd has already taken is handled again,
+/// which for a doorbell is one kick too many. Both are harmless; losing a write is not.
+fn is_new_mmio(before: Option<MmioExit>, after: Option<MmioExit>) -> bool {
+    let key = |m: MmioExit| (m.phys_addr, m.data, m.size, m.reg_nr, m.is_write);
+    match (before, after) {
+        (_, None) => false,
+        (None, Some(after)) => (1..=after.data.len() as u64).contains(&after.size),
+        (Some(before), Some(after)) => {
+            (1..=after.data.len() as u64).contains(&after.size) && key(before) != key(after)
+        }
+    }
+}
+
+impl GeniezoneVcpu {
+    /// The MMIO exit in the run structure, if that is what it holds.
+    #[allow(clippy::cast_ptr_alignment)]
+    fn last_mmio(&self) -> Option<MmioExit> {
+        let run = self.run_mmap.as_ptr() as *const gzvm_vcpu_run;
+        // SAFETY:
+        // Safe because we mapped enough memory to hold the gzvm_vcpu_run struct, page aligned, and
+        // `exit_reason` says which union field is valid. Only this thread and its GZVM_RUN write
+        // these fields.
+        unsafe {
+            ((*run).exit_reason == GZVM_EXIT_MMIO).then(|| (*run).__bindgen_anon_1.mmio)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mmio(phys_addr: u64, value: u8, is_write: u8) -> Option<MmioExit> {
+        Some(MmioExit {
+            phys_addr,
+            data: [value, 0, 0, 0, 0, 0, 0, 0],
+            size: 1,
+            reg_nr: 3,
+            is_write,
+        })
+    }
+
+    #[test]
+    fn interrupted_run_finds_new_mmio() {
+        // Nothing new: the run was refused, or interrupted by something else.
+        assert!(!is_new_mmio(None, None));
+        assert!(!is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3ff, 1, 1)));
+        assert!(!is_new_mmio(mmio(0x3ff, 1, 1), None));
+        // The first access, another address, another value, a read after a write.
+        assert!(is_new_mmio(None, mmio(0x3ff, 1, 1)));
+        assert!(is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3f8, 1, 1)));
+        assert!(is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3ff, 2, 1)));
+        assert!(is_new_mmio(mmio(0x3ff, 1, 1), mmio(0x3ff, 1, 0)));
+        // The same write again, after handle_mmio has inverted the handled one.
+        assert!(is_new_mmio(mmio(0x3ff, !1, 1), mmio(0x3ff, 1, 1)));
+        // A size that does not fit the buffer is not an access.
+        let mut bad = mmio(0x3ff, 1, 1).unwrap();
+        bad.size = 9;
+        assert!(!is_new_mmio(None, Some(bad)));
+    }
+}
+
 impl Vcpu for GeniezoneVcpu {
     fn try_clone(&self) -> Result<Self> {
         let vm = self.vm.try_clone()?;
@@ -1541,11 +1613,19 @@ impl Vcpu for GeniezoneVcpu {
     // The pointer is page aligned so casting to a different type is well defined, hence the clippy
     // allow attribute.
     fn run(&mut self) -> Result<VcpuExit> {
+        let before = self.last_mmio();
         // SAFETY:
         // Safe because we know that our file is a VCPU fd and we verify the return result.
         let ret = unsafe { ioctl_with_val(self, GZVM_RUN, self.run_mmap.as_ptr() as u64) };
         if ret != 0 {
-            return errno_result();
+            let err = Error::last();
+            // GZVM copies the exit to us before it looks for a pending signal, so EINTR can come
+            // with an MMIO exit that nobody has handled. Entering the guest again would lose a
+            // write and answer a read with what the buffer held before.
+            if err.errno() == libc::EINTR && is_new_mmio(before, self.last_mmio()) {
+                return Ok(VcpuExit::Mmio);
+            }
+            return Err(err);
         }
 
         // SAFETY:
@@ -1557,7 +1637,17 @@ impl Vcpu for GeniezoneVcpu {
             GZVM_EXIT_MMIO => Ok(VcpuExit::Mmio),
             GZVM_EXIT_IRQ => Ok(VcpuExit::IrqWindowOpen),
             GZVM_EXIT_HVC => Ok(VcpuExit::Hypercall),
-            GZVM_EXIT_EXCEPTION => Err(Error::new(EINVAL)),
+            GZVM_EXIT_EXCEPTION => {
+                // SAFETY:
+                // Safe because the exit_reason (which comes from the kernel) told us which
+                // union field to use.
+                let exception = unsafe { run.__bindgen_anon_1.exception };
+                error!(
+                    "vcpu {}: gzvm exception {:#x}, error code {:#x}",
+                    self.id, exception.exception, exception.error_code
+                );
+                Err(Error::new(EINVAL))
+            }
             GZVM_EXIT_DEBUG => Ok(VcpuExit::Debug),
             GZVM_EXIT_FAIL_ENTRY => {
                 // SAFETY:
@@ -1587,7 +1677,22 @@ impl Vcpu for GeniezoneVcpu {
                     }
                 }
             }
-            GZVM_EXIT_INTERNAL_ERROR => Ok(VcpuExit::InternalError),
+            GZVM_EXIT_INTERNAL_ERROR => {
+                // SAFETY:
+                // Safe because the exit_reason (which comes from the kernel) told us which
+                // union field to use.
+                let internal = unsafe { run.__bindgen_anon_1.internal };
+                let ndata = (internal.ndata as usize).min(internal.data.len());
+                // One known cause: GenieZone does not forward accesses to unmapped addresses
+                // above the start of RAM, it ends the vCPU like this instead.
+                error!(
+                    "vcpu {}: gzvm internal error, suberror {:#x}, data {:x?}",
+                    self.id,
+                    internal.suberror,
+                    &internal.data[..ndata]
+                );
+                Ok(VcpuExit::InternalError)
+            }
             GZVM_EXIT_SHUTDOWN => Ok(VcpuExit::Shutdown(Ok(()))),
             GZVM_EXIT_UNKNOWN => {
                 error!("unknown gzvm exit reason (GZVM_EXIT_UNKNOWN)");
@@ -1617,10 +1722,14 @@ impl Vcpu for GeniezoneVcpu {
         let data = &mut mmio.data[..mmio.size as usize];
 
         if mmio.is_write != 0 {
-            handle_fn(IoParams {
+            let result = handle_fn(IoParams {
                 address,
                 operation: IoOperation::Write(data),
-            })
+            });
+            // Nobody reads the data of a write that has been handled. Change it, so that `run` can
+            // tell the guest writing the same value again from this exit, still in the buffer.
+            data.iter_mut().for_each(|byte| *byte = !*byte);
+            result
         } else {
             handle_fn(IoParams {
                 address,

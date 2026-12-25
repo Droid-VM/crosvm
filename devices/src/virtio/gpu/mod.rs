@@ -795,7 +795,7 @@ impl Frontend {
                 };
 
                 self.virtio_gpu
-                    .resource_create_3d(resource_id, resource_create_3d)
+                    .resource_create_2d(resource_id, resource_create_3d)
             }
             GpuCommand::ResourceUnref(info) => {
                 self.virtio_gpu
@@ -1616,7 +1616,7 @@ impl Worker {
             } else if self.state.virtio_gpu.has_boot_linear_fb() {
                 match self
                     .request_receiver
-                    .recv_timeout(std::time::Duration::from_millis(80))
+                    .recv_timeout(self.state.virtio_gpu.boot_linear_fb_poll_interval())
                 {
                     Ok(r) => r,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1980,12 +1980,14 @@ impl Worker {
 
             // Re-present active scanouts when a display consumer attaches (woken via
             // WorkerToken::Display's Event in wait_ctx, with zero polling while idle).
+            // When `display_available` was set, `process_display()` already checked
+            // `take_consumer_arrival()` and called `represent_scanouts()`.
             let (has_consumer, consumer_gen) = self.state.virtio_gpu.display_consumer_state();
             let consumer_reattached =
                 has_consumer && (!last_has_consumer || consumer_gen != last_consumer_gen);
             last_has_consumer = has_consumer;
             last_consumer_gen = consumer_gen;
-            if consumer_reattached {
+            if consumer_reattached && !display_available {
                 self.state.virtio_gpu.re_present_scanouts();
             }
 

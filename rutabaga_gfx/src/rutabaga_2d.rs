@@ -17,6 +17,9 @@ use crate::snapshot::RutabagaSnapshotReader;
 use crate::snapshot::RutabagaSnapshotWriter;
 
 /// Transfers a resource from potentially many chunked src slices to a dst slice.
+///
+/// `dst_offset` is where the resource starts in `dst`; `src_offset` is where the rectangle starts
+/// in `srcs`.
 fn transfer_2d(
     resource_w: u32,
     resource_h: u32,
@@ -49,7 +52,6 @@ fn transfer_2d(
     let dst_resource_offset = dst_offset + (rect_y * dst_stride) + (rect_x * bytes_per_pixel);
 
     let src_stride = src_stride as u64;
-    let src_resource_offset = src_offset + (rect_y * src_stride) + (rect_x * bytes_per_pixel);
 
     let mut next_src;
     let mut next_line;
@@ -74,7 +76,7 @@ fn transfer_2d(
 
         // Cumulative start/end offsets of the next line to copy within all srcs.
         let src_line_start_offset =
-            checked_arithmetic!(src_resource_offset + src_line_vertical_offset)?;
+            checked_arithmetic!(src_offset + src_line_vertical_offset)?;
         let src_line_end_offset =
             checked_arithmetic!(src_line_start_offset + src_line_horizontal_offset)?;
 
@@ -140,6 +142,51 @@ fn transfer_2d(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 4x4 resource whose pixels are numbered from 1, line by line.
+    fn numbered() -> Vec<u8> {
+        (1..=16u32).flat_map(|pixel| pixel.to_le_bytes()).collect()
+    }
+
+    fn pixels(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks(4)
+            .map(|pixel| u32::from_le_bytes(pixel.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn src_offset_is_the_first_pixel_of_the_rectangle() {
+        let src = numbered();
+        let mut dst = vec![0u8; 64];
+        // The 2x2 rectangle at (1, 2), as a guest describes it: offset = y * stride + x * 4. The
+        // backing pages end in the middle of a line.
+        let (first, second) = src.split_at(44);
+        transfer_2d(
+            4,
+            4,
+            1,
+            2,
+            2,
+            2,
+            16,
+            0,
+            IoSliceMut::new(&mut dst),
+            16,
+            2 * 16 + 4,
+            &[first, second],
+        )
+        .unwrap();
+        assert_eq!(
+            pixels(&dst),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 11, 0, 0, 14, 15, 0]
+        );
+    }
 }
 
 pub struct Rutabaga2D {
@@ -222,6 +269,7 @@ impl RutabagaComponent for Rutabaga2D {
         }
 
         let src_stride = resource_bpp * info_2d.width;
+        // virtio-gpu's offset is already that of the rectangle's first pixel.
         let src_offset = transfer.offset;
 
         let dst_stride = resource_bpp * info_2d.width;
@@ -262,7 +310,8 @@ impl RutabagaComponent for Rutabaga2D {
         // All offical virtio_gpu formats are 4 bytes per pixel.
         let resource_bpp = 4;
         let src_stride = resource_bpp * info_2d.width;
-        let src_offset = 0;
+        let src_offset =
+            transfer.y as u64 * src_stride as u64 + transfer.x as u64 * resource_bpp as u64;
         let dst_offset = 0;
 
         let dst_slice = buf.ok_or(RutabagaError::SpecViolation(

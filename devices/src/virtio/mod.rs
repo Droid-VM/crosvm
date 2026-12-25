@@ -316,6 +316,24 @@ pub fn event_idx_enabled() -> bool {
     EVENT_IDX_ENABLED.load(Ordering::SeqCst)
 }
 
+/// Whether a virtio device raises INTx again while the guest has yet to read the interrupt status.
+///
+/// By default it does not: the line is still high, and the hypervisor presents it again after the
+/// guest's EOI. GenieZone makes the interrupt pending once per injection, and accepts a resample
+/// eventfd without ever signalling it, so the GenieZone launcher sets this before any device is
+/// created. MSI-X is not affected.
+static INTX_RETRIGGER: AtomicBool = AtomicBool::new(false);
+
+/// Make virtio devices created from now on raise INTx for every event.
+pub fn set_intx_retrigger(enabled: bool) {
+    INTX_RETRIGGER.store(enabled, Ordering::SeqCst);
+}
+
+/// Returns whether virtio devices raise INTx for every event.
+pub fn intx_retrigger() -> bool {
+    INTX_RETRIGGER.load(Ordering::SeqCst)
+}
+
 /// Returns the set of reserved base features common to all virtio devices.
 pub fn base_features(protection_type: ProtectionType) -> u64 {
     let mut features: u64 = 1 << VIRTIO_F_VERSION_1 | 1 << VIRTIO_F_SUSPEND;

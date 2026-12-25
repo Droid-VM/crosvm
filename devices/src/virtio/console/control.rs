@@ -57,8 +57,7 @@ fn process_control_msg(
                 return Err(anyhow!("console device ready failure ({value})"));
             }
 
-            for (index, port) in ports.iter().enumerate() {
-                let port_id = index as u32;
+            for port_id in 0..ports.len() as u32 {
                 // TODO(dverkamp): cap the size of `pending_receive_control_msgs` somehow
                 pending_receive_control_msgs.push_back(control_msg(
                     port_id,
@@ -66,15 +65,6 @@ fn process_control_msg(
                     0,
                     &[],
                 ));
-
-                if let Some(name) = port.name() {
-                    pending_receive_control_msgs.push_back(control_msg(
-                        port_id,
-                        VIRTIO_CONSOLE_PORT_NAME,
-                        0,
-                        name.as_bytes(),
-                    ));
-                }
             }
             Ok(())
         }
@@ -87,6 +77,17 @@ fn process_control_msg(
             let port = ports
                 .get(id as usize)
                 .with_context(|| format!("invalid port id {id}"))?;
+
+            // Not together with DEVICE_ADD: the Windows driver creates the port asynchronously and
+            // drops the name of a port it does not have yet.
+            if let Some(name) = port.name() {
+                pending_receive_control_msgs.push_back(control_msg(
+                    id,
+                    VIRTIO_CONSOLE_PORT_NAME,
+                    0,
+                    name.as_bytes(),
+                ));
+            }
 
             pending_receive_control_msgs.push_back(control_msg(
                 id,
@@ -180,5 +181,66 @@ pub fn process_control_receive_queue(
 
     if needs_interrupt {
         queue.trigger_interrupt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vm_memory::GuestAddress;
+    use vm_memory::GuestMemory;
+    use zerocopy::FromBytes;
+
+    use super::*;
+    use crate::virtio::console::port::ConsolePort;
+    use crate::virtio::console::port::ConsolePortInfo;
+    use crate::virtio::create_descriptor_chain;
+    use crate::virtio::DescriptorType;
+
+    /// What the device answers to one control message about port 0, as (event, text) pairs.
+    fn answers(ports: &[WorkerPort], event: u16) -> Vec<(u16, Vec<u8>)> {
+        let memory = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let size = size_of::<virtio_console_control>();
+        let mut chain = create_descriptor_chain(
+            &memory,
+            GuestAddress(0),
+            GuestAddress(0x100),
+            vec![(DescriptorType::Readable, size as u32)],
+            0,
+        )
+        .unwrap();
+        memory
+            .write_all_at_addr(&control_msg(0, event, 1, &[]), GuestAddress(0x100))
+            .unwrap();
+        let mut pending = VecDeque::new();
+        process_control_msg(&mut chain.reader, ports, &mut pending).unwrap();
+        pending
+            .iter()
+            .map(|message| {
+                let (header, text) = virtio_console_control::read_from_prefix(message).unwrap();
+                (header.event.to_native(), text.to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_a_port_once_the_guest_has_it() {
+        let info = ConsolePortInfo {
+            console: false,
+            name: Some("org.example.0".to_string()),
+        };
+        let mut port = ConsolePort::new(None, None, Some(info), Vec::new());
+        let ports = [WorkerPort::from_console_port(&mut port)];
+
+        assert_eq!(
+            answers(&ports, VIRTIO_CONSOLE_DEVICE_READY),
+            [(VIRTIO_CONSOLE_DEVICE_ADD, vec![])]
+        );
+        assert_eq!(
+            answers(&ports, VIRTIO_CONSOLE_PORT_READY),
+            [
+                (VIRTIO_CONSOLE_PORT_NAME, b"org.example.0".to_vec()),
+                (VIRTIO_CONSOLE_PORT_OPEN, vec![]),
+            ]
+        );
     }
 }
