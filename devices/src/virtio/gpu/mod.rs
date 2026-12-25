@@ -78,7 +78,6 @@ pub use self::protocol::virtio_gpu_config;
 pub use self::protocol::VIRTIO_GPU_F_CONTEXT_INIT;
 pub use self::protocol::VIRTIO_GPU_F_CREATE_GUEST_HANDLE;
 pub use self::protocol::VIRTIO_GPU_F_EDID;
-pub use self::protocol::VIRTIO_GPU_F_FENCE_PASSING;
 pub use self::protocol::VIRTIO_GPU_F_RESOURCE_BLOB;
 pub use self::protocol::VIRTIO_GPU_F_RESOURCE_UUID;
 pub use self::protocol::VIRTIO_GPU_F_VIRGL;
@@ -2868,10 +2867,6 @@ impl VirtioDevice for Gpu {
             if self.udmabuf {
                 virtio_gpu_features |= 1 << VIRTIO_GPU_F_CREATE_GUEST_HANDLE;
             }
-
-            // New experimental/unstable feature, not upstreamed.
-            // Safe to enable because guest must explicitly opt-in.
-            virtio_gpu_features |= 1 << VIRTIO_GPU_F_FENCE_PASSING;
         }
 
         self.base_features | virtio_gpu_features

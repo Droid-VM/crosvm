@@ -117,8 +117,11 @@ pub mod gpu {
     pub const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 2;
     pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
     pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
+    // 5 is VIRTIO_GPU_F_BLOB_ALIGNMENT, which comes with a field of the configuration space where
+    // boot_pool has its own. It used to be an experiment with fence passing here. A guest since
+    // Linux 7.2 took that for the alignment, found it to be 0, and could not create any blob
+    // resource.
     /* The following capabilities are not upstreamed. */
-    pub const VIRTIO_GPU_F_FENCE_PASSING: u32 = 5;
     pub const VIRTIO_GPU_F_CREATE_GUEST_HANDLE: u32 = 6;
 
     pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 0x0001;
