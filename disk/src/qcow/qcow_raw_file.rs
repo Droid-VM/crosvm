@@ -22,6 +22,7 @@ use zerocopy::IntoBytes;
 // compressed L2 entries (which the qcow2 spec forbids).
 use super::CLUSTER_USED_FLAG;
 use super::COMPRESSED_FLAG;
+use super::SHARED_FLAG;
 use super::ZERO_FLAG;
 
 /// A qcow file. Allows reading/writing clusters and appending clusters.
@@ -99,6 +100,9 @@ impl QcowRawFile {
             } else if *addr & ZERO_FLAG != 0 {
                 // Zero cluster: no host offset, no OFLAG_COPIED.
                 ZERO_FLAG
+            } else if *addr & SHARED_FLAG != 0 {
+                // An internal snapshot references the cluster too: no OFLAG_COPIED.
+                *addr & !SHARED_FLAG
             } else {
                 *addr | non_zero_flags
             };

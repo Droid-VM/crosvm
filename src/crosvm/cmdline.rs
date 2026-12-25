@@ -1104,6 +1104,8 @@ pub struct RunCommand {
     #[serde(default)]
     #[merge(strategy = append)]
     /// parameters for setting up a block device.
+    /// Internal snapshots of a writable QCOW2 image stay as they are
+    /// (qcow2-snapshots); they are made and applied by qemu-img.
     /// Valid keys:
     ///     path=PATH - Path to the disk image. Can be specified
     ///         without the key as the first argument.

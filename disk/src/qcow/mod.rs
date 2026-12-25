@@ -120,7 +120,11 @@ pub enum Error {
     SettingRefcountRefcount(io::Error),
     #[error("size too small for number of clusters")]
     SizeTooSmallForNumberOfClusters,
-    #[error("internal snapshots are not supported for writable images")]
+    #[error("the refcount table is too small to write beside internal snapshots")]
+    SnapshotsNeedRefcounts,
+    #[error(
+        "internal snapshots are not supported for writable images whose refcounts need a repair"
+    )]
     SnapshotsUnsupported,
     #[error("l1 entry table too large: {0}")]
     TooManyL1Entries(u64),
@@ -178,6 +182,10 @@ const CLUSTER_USED_FLAG: u64 = 1 << 63;
 // whatever the backing file holds there, without any host storage. In the L2 cache such a cluster
 // is kept as exactly `ZERO_FLAG` (offset 0).
 const ZERO_FLAG: u64 = 1 << 0;
+// Only in memory, on plain L2 entries (where the bit is reserved, and zero) and on L1 entries about
+// to be written: an internal snapshot references the cluster too, so it must be copied before it is
+// written, and `OFLAG_COPIED` must not be set on it.
+const SHARED_FLAG: u64 = 1 << 1;
 const COMPATIBLE_FEATURES_LAZY_REFCOUNTS: u64 = 1 << 0;
 
 // qcow2 "incompatible feature" bits (header offset 72). A bit set here that the implementation
@@ -686,6 +694,8 @@ enum ReadSource<'a> {
 struct QcowFileInner {
     raw_file: QcowRawFile,
     header: QcowHeader,
+    // Whether clusters may be shared with internal snapshots. Never for images opened read-only.
+    has_snapshots: bool,
     l1_table: VecCache<u64>,
     l2_entries: u64,
     l2_cache: CacheMap<VecCache<u64>>,
@@ -812,16 +822,9 @@ impl QcowFile {
         offset_is_cluster_boundary(header.l1_table_offset, header.cluster_bits)?;
         offset_is_cluster_boundary(header.snapshots_offset, header.cluster_bits)?;
 
-        // Internal snapshots are not implemented, and opening such an image for writing would
-        // damage them rather than merely ignore them: writes never copy a cluster that a
-        // snapshot still shares (`file_offset_write` reuses any already-mapped cluster without
-        // consulting its refcount), and a refcount rebuild only walks the active L1 table, so
-        // clusters reachable only from a snapshot are counted as free and handed out again.
-        // Reading is unaffected - the active L1 table is complete on its own - so read-only
-        // users, notably backing files, still work.
-        if !params.is_read_only && header.nb_snapshots != 0 {
-            return Err(Error::SnapshotsUnsupported);
-        }
+        // Writes copy whatever an internal snapshot still shares, which its refcount tells
+        // (`SHARED_FLAG`). Snapshots cannot be made, applied or deleted here.
+        let has_snapshots = !params.is_read_only && header.nb_snapshots != 0;
         // refcount table must be a cluster boundary, and within the file's virtual or actual size.
         offset_is_cluster_boundary(header.refcount_table_offset, header.cluster_bits)?;
         let file_size = file.metadata().map_err(Error::GettingFileSize)?.len();
@@ -858,6 +861,11 @@ impl QcowFile {
 
         let mut raw_file =
             QcowRawFile::from(file, cluster_size).ok_or(Error::InvalidClusterSize)?;
+        // A rebuild only walks the active L1 table: clusters that only a snapshot references would be
+        // counted as free and handed out again. `qemu-img check -r all` can repair such an image.
+        if refcount_rebuild_required && has_snapshots {
+            return Err(Error::SnapshotsUnsupported);
+        }
         if refcount_rebuild_required {
             QcowFileInner::rebuild_refcounts(&mut raw_file, header.clone())?;
         }
@@ -887,17 +895,33 @@ impl QcowFile {
             (num_clusters + l1_clusters + num_l2_clusters + header_clusters) as u32,
         );
         // Check that the given header doesn't have a suspiciously sized refcount table.
-        if u64::from(header.refcount_table_clusters) > 2 * refcount_clusters {
+        if !has_snapshots && u64::from(header.refcount_table_clusters) > 2 * refcount_clusters {
             return Err(Error::RefcountTableTooLarge);
         }
         if l1_clusters + refcount_clusters > MAX_RAM_POINTER_TABLE_SIZE {
             return Err(Error::TooManyRefcounts(refcount_clusters));
         }
         let refcount_block_entries = cluster_size / refcount_bytes;
+        let refcount_table_entries = if has_snapshots {
+            // The file holds more than the disk is large, so the whole table counts.
+            u64::from(header.refcount_table_clusters) * (cluster_size / size_of::<u64>() as u64)
+        } else {
+            refcount_clusters
+        };
+        // The table cannot grow here. Every cluster of the disk may be copied once, on top of what
+        // the file holds; an image that has no counts for that would run full halfway. A table of
+        // one cluster is enough for 16 TiB with clusters of 64 KiB.
+        if has_snapshots {
+            let clusters = file_size.div_ceil(cluster_size) + num_clusters + num_l2_clusters;
+            let needed = clusters + clusters / refcount_block_entries * 2 + 64;
+            if needed > refcount_table_entries * refcount_block_entries {
+                return Err(Error::SnapshotsNeedRefcounts);
+            }
+        }
         let refcounts = RefCount::new(
             &mut raw_file,
             header.refcount_table_offset,
-            refcount_clusters,
+            refcount_table_entries,
             refcount_block_entries,
             cluster_size,
         )
@@ -911,6 +935,7 @@ impl QcowFile {
         let mut inner = QcowFileInner {
             raw_file,
             header,
+            has_snapshots,
             l1_table,
             l2_entries,
             l2_cache: CacheMap::new(l2_cache_max),
@@ -1383,8 +1408,7 @@ impl QcowFileInner {
 
         if !self.l2_cache.contains_key(&l1_index) {
             // Not in the cache.
-            let table =
-                VecCache::from_vec(Self::read_l2_cluster(&mut self.raw_file, l2_addr_disk)?);
+            let table = VecCache::from_vec(self.load_l2_table(l2_addr_disk)?);
 
             let l1_table = &self.l1_table;
             let raw_file = &mut self.raw_file;
@@ -1408,7 +1432,7 @@ impl QcowFileInner {
             return Ok(ClusterData::Zero);
         }
         Ok(ClusterData::Plain(
-            cluster_addr + self.raw_file.cluster_offset(address),
+            (cluster_addr & !SHARED_FLAG) + self.raw_file.cluster_offset(address),
         ))
     }
 
@@ -1444,7 +1468,7 @@ impl QcowFileInner {
                 self.l1_table[l1_index] = new_addr;
                 VecCache::new(self.l2_entries as usize)
             } else {
-                VecCache::from_vec(Self::read_l2_cluster(&mut self.raw_file, l2_addr_disk)?)
+                VecCache::from_vec(self.load_l2_table(l2_addr_disk)?)
             };
             let l1_table = &self.l1_table;
             let raw_file = &mut self.raw_file;
@@ -1516,6 +1540,24 @@ impl QcowFileInner {
                 self.update_cluster_addr(l1_index, l2_index, cluster_addr, &mut set_refcounts)?;
                 cluster_addr
             }
+            entry if entry & SHARED_FLAG != 0 => {
+                // An internal snapshot keeps the old cluster.
+                let shared = entry & !SHARED_FLAG;
+                let initial_data = if overwrites_cluster {
+                    None
+                } else {
+                    let mut data = vec![0u8; self.raw_file.cluster_size() as usize];
+                    self.raw_file
+                        .file()
+                        .read_exact_at_volatile(VolatileSlice::new(&mut data), shared)?;
+                    Some(data)
+                };
+                let cluster_addr = self.append_data_cluster(initial_data)?;
+                self.update_cluster_addr(l1_index, l2_index, cluster_addr, &mut set_refcounts)?;
+                let refcount = self.shared_refcount(shared)?;
+                set_refcounts.push((shared, refcount - 1));
+                cluster_addr
+            }
             a => a,
         };
 
@@ -1542,8 +1584,17 @@ impl QcowFileInner {
             // The index must be valid from when it was insterted.
             let addr = self.l1_table[l1_index];
             if addr != 0 {
-                self.unref_clusters.push(addr);
-                set_refcounts.push((addr, 0));
+                let refcount = if self.has_snapshots {
+                    self.shared_refcount(addr)?
+                } else {
+                    1
+                };
+                // A table that an internal snapshot shares stays with the snapshot. What the table
+                // references has been counted for both of them since the snapshot was made.
+                if refcount == 1 {
+                    self.unref_clusters.push(addr);
+                }
+                set_refcounts.push((addr, refcount - 1));
             }
 
             // Allocate a new cluster to store the L2 table and update the L1 table to point
@@ -1558,6 +1609,53 @@ impl QcowFileInner {
         // 'unwrap' is OK because it was just added.
         self.l2_cache.get_mut(&l1_index).unwrap()[l2_index] = cluster_addr;
         Ok(())
+    }
+
+    // The refcount of a cluster that is in use.
+    fn shared_refcount(&mut self, address: u64) -> io::Result<u16> {
+        match self
+            .refcounts
+            .get_cluster_refcount(&mut self.raw_file, address)
+        {
+            Ok(refcount) if refcount != 0 => Ok(refcount),
+            _ => Err(io::Error::from_raw_os_error(EINVAL)),
+        }
+    }
+
+    // Gives the image its own copy of the (cached) L2 table when an internal snapshot has it too.
+    fn unshare_l2_table(&mut self, l1_index: usize, l2_index: usize) -> io::Result<()> {
+        // A dirty table is at a place of its own already.
+        if !self.has_snapshots || self.l2_cache.get(&l1_index).unwrap().dirty() {
+            return Ok(());
+        }
+        if self.shared_refcount(self.l1_table[l1_index])? == 1 {
+            return Ok(());
+        }
+        let entry = self.l2_cache.get(&l1_index).unwrap()[l2_index];
+        let mut set_refcounts = Vec::new();
+        self.update_cluster_addr(l1_index, l2_index, entry, &mut set_refcounts)?;
+        for (addr, count) in set_refcounts {
+            let mut newly_unref = self.set_cluster_refcount(addr, count)?;
+            self.unref_clusters.append(&mut newly_unref);
+        }
+        Ok(())
+    }
+
+    // Reads an L2 table and marks what internal snapshots share.
+    fn load_l2_table(&mut self, cluster_addr: u64) -> io::Result<Vec<u64>> {
+        let mut table = Self::read_l2_cluster(&mut self.raw_file, cluster_addr)?;
+        if self.has_snapshots {
+            // `OFLAG_COPIED` says the same, but only when whoever wrote the image kept it right.
+            for entry in &mut table {
+                if *entry != 0
+                    && *entry & (COMPRESSED_FLAG | ZERO_FLAG) == 0
+                    && self.shared_refcount(*entry)? > 1
+                {
+                    *entry |= SHARED_FLAG;
+                }
+            }
+        }
+        Ok(table)
     }
 
     // Allocate a new cluster and return its offset within the raw file.
@@ -1621,8 +1719,7 @@ impl QcowFileInner {
 
         if !self.l2_cache.contains_key(&l1_index) {
             // Not in the cache.
-            let table =
-                VecCache::from_vec(Self::read_l2_cluster(&mut self.raw_file, l2_addr_disk)?);
+            let table = VecCache::from_vec(self.load_l2_table(l2_addr_disk)?);
             let l1_table = &self.l1_table;
             let raw_file = &mut self.raw_file;
             self.l2_cache.insert(l1_index, table, |index, evicted| {
@@ -1639,6 +1736,8 @@ impl QcowFileInner {
             // This cluster is already unallocated; nothing to do.
             return Ok(());
         }
+        // The entry is changed in place below, which a table of a snapshot must not be.
+        self.unshare_l2_table(l1_index, l2_index)?;
         // COMPRESSED before ZERO: a compressed descriptor encodes a byte offset in its low bits,
         // so bit 0 (ZERO_FLAG) is set for about half of them. Testing ZERO first drops the mapping
         // without releasing the compressed host storage -- a leak that grows with every discard.
@@ -1659,6 +1758,7 @@ impl QcowFileInner {
             return Ok(());
         }
 
+        let cluster_addr = cluster_addr & !SHARED_FLAG;
         // Decrement the refcount.
         let refcount = self
             .refcounts
@@ -1714,7 +1814,7 @@ impl QcowFileInner {
                 self.l1_table[l1_index] = new_addr;
                 VecCache::new(self.l2_entries as usize)
             } else {
-                VecCache::from_vec(Self::read_l2_cluster(&mut self.raw_file, l2_addr_disk)?)
+                VecCache::from_vec(self.load_l2_table(l2_addr_disk)?)
             };
             let l1_table = &self.l1_table;
             let raw_file = &mut self.raw_file;
@@ -1771,7 +1871,8 @@ impl QcowFileInner {
                     Some(self.file_offset_write(curr_addr, count)?)
                 } else {
                     match self.file_offset_read(curr_addr)? {
-                        ClusterData::Plain(offset) => Some(offset),
+                        // Copied first if an internal snapshot has it too.
+                        ClusterData::Plain(_) => Some(self.file_offset_write(curr_addr, count)?),
                         // Any space in unallocated clusters can be left alone, since
                         // unallocated clusters already read back as zeroes.
                         ClusterData::Unallocated => None,
@@ -2114,9 +2215,18 @@ impl QcowFileInner {
             // on each non-zero L1 entry. Re-OR `CLUSTER_USED_FLAG` here so we don't strip the flag
             // qemu set; otherwise `qemu-img check` reports "OFLAG_COPIED L2 cluster" for every
             // entry.
+            // Tables that an internal snapshot shares are the exception.
+            let mut values = self.l1_table.get_values().to_vec();
+            if self.has_snapshots {
+                for addr in values.iter_mut().filter(|addr| **addr != 0) {
+                    if self.shared_refcount(*addr)? > 1 {
+                        *addr |= SHARED_FLAG;
+                    }
+                }
+            }
             self.raw_file.write_pointer_table(
                 self.header.l1_table_offset,
-                self.l1_table.get_values(),
+                &values,
                 CLUSTER_USED_FLAG,
             )?;
             self.l1_table.mark_clean();
@@ -2842,13 +2952,183 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_rejected_when_writable() {
+    fn snapshots_rejected_when_refcounts_need_a_rebuild() {
         let mut header = valid_header();
         header[63] = 1; // nb_snapshots
         with_basic_file(&header, |disk_file: File| {
+            // The refcounts of this one are all zero.
             QcowFile::from(disk_file, test_params())
-                .expect_err("Image with internal snapshots opened for writing.");
+                .expect_err("Refcounts were rebuilt without looking at the snapshots.");
         });
+    }
+
+    fn qemu_img(args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new("qemu-img")
+            .args(args)
+            .output()
+            .ok()?;
+        assert!(
+            output.status.success(),
+            "qemu-img {args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    // Writes to images whose clusters internal snapshots share, against a model of the contents.
+    // qemu-img makes, restores and deletes the snapshots and judges the result.
+    fn write_beside_snapshots(options: &str, size: usize, compressed: bool, backing: bool) {
+        if qemu_img(&["--version"]).is_none() {
+            eprintln!("qemu-img is not here: writing beside snapshots was not tested");
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let (image, raw, out) = (path("image.qcow2"), path("raw"), path("out"));
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % below
+        };
+        let mut model: Vec<u8> = (0..size)
+            .map(|i| if (i >> 17) % 3 == 0 { 0 } else { (i >> 9) as u8 })
+            .collect();
+        std::fs::write(&raw, &model).unwrap();
+        if backing {
+            qemu_img(&[
+                "create", "-q", "-f", "qcow2", "-F", "raw", "-b", &raw, "-o", options, &image,
+            ]);
+        } else {
+            let mut args = vec!["convert", "-f", "raw", "-O", "qcow2", "-o", options];
+            if compressed {
+                args.push("-c");
+            }
+            args.extend([raw.as_str(), image.as_str()]);
+            qemu_img(&args);
+        }
+        let open = || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&image)
+                .unwrap();
+            QcowFile::from(file, test_params()).unwrap()
+        };
+        let check = |snapshots: &[(String, Vec<u8>)], model: &[u8]| {
+            // Fails for errors as well as for leaked clusters.
+            qemu_img(&["check", "-q", "-f", "qcow2", &image]);
+            qemu_img(&["convert", "-f", "qcow2", "-O", "raw", &image, &out]);
+            assert!(std::fs::read(&out).unwrap() == model, "contents");
+            for (name, contents) in snapshots {
+                qemu_img(&[
+                    "convert", "-f", "qcow2", "-O", "raw", "-l", name, &image, &out,
+                ]);
+                assert!(
+                    &std::fs::read(&out).unwrap() == contents,
+                    "snapshot {name} changed"
+                );
+            }
+        };
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        for round in 0..9 {
+            match round {
+                0..=2 | 6 => {
+                    let name = format!("s{round}");
+                    qemu_img(&["snapshot", "-c", &name, &image]);
+                    snapshots.push((name, model.clone()));
+                }
+                3 | 7 => {
+                    let (name, contents) = &snapshots[random(snapshots.len())];
+                    qemu_img(&["snapshot", "-a", name, &image]);
+                    model.clone_from(contents);
+                }
+                4 | 8 => {
+                    let (name, _) = snapshots.remove(random(snapshots.len()));
+                    qemu_img(&["snapshot", "-d", &name, &image]);
+                }
+                _ => {}
+            }
+            let mut qcow = open();
+            for step in 0..120 {
+                let from = random(size - 1);
+                let most = 1 << (1 + random(18));
+                let len = 1 + random((size - from).min(most));
+                match random(6) {
+                    0 => {
+                        qcow.punch_hole(from as u64, len as u64).unwrap();
+                        model[from..from + len].fill(0);
+                    }
+                    1 => {
+                        qcow.write_zeroes_all_at(from as u64, len).unwrap();
+                        model[from..from + len].fill(0);
+                    }
+                    _ => {
+                        let data: Vec<u8> = (0..len).map(|i| (i + step * 7 + round) as u8).collect();
+                        write_all_at(&mut qcow, &data, from as u64).unwrap();
+                        model[from..from + len].copy_from_slice(&data);
+                    }
+                }
+                if random(20) == 0 {
+                    qcow.fsync().unwrap();
+                }
+                if random(10) == 0 {
+                    let from = random(size - 1);
+                    let mut data = vec![0u8; 1 + random((size - from).min(300_000))];
+                    read_exact_at(&mut qcow, &mut data, from as u64).unwrap();
+                    assert!(data == model[from..from + data.len()], "reading back");
+                }
+            }
+            drop(qcow);
+            check(&snapshots, &model);
+        }
+    }
+
+    #[test]
+    fn writes_beside_snapshots() {
+        write_beside_snapshots("cluster_size=64k", 5 << 20, false, false);
+    }
+
+    #[test]
+    fn writes_beside_snapshots_many_l2_tables() {
+        // An L2 table of 128 entries covers 128 KiB: far more tables than the cache holds.
+        write_beside_snapshots("cluster_size=1k", 12 << 20, false, false);
+        write_beside_snapshots("cluster_size=4k", 40 << 20, false, false);
+    }
+
+    #[test]
+    fn snapshots_rejected_when_the_refcount_table_is_small() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let image = dir.path().join("image.qcow2");
+        let name = image.to_str().unwrap();
+        // One cluster of the table is for 8 MiB of the file.
+        if qemu_img(&["--version"]).is_none() {
+            return;
+        }
+        qemu_img(&["create", "-q", "-f", "qcow2", "-o", "cluster_size=512", name, "9M"]);
+        qemu_img(&["snapshot", "-c", "one", name]);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&image)
+            .unwrap();
+        assert!(matches!(
+            QcowFile::from(file, test_params()),
+            Err(Error::SnapshotsNeedRefcounts)
+        ));
+    }
+
+    #[test]
+    fn writes_beside_snapshots_compressed() {
+        write_beside_snapshots("cluster_size=64k", 5 << 20, true, false);
+        write_beside_snapshots("cluster_size=4k,compression_type=zstd", 5 << 20, true, false);
+    }
+
+    #[test]
+    fn writes_beside_snapshots_with_backing() {
+        write_beside_snapshots("cluster_size=64k", 5 << 20, false, true);
     }
 
     #[test]
