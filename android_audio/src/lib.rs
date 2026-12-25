@@ -1652,12 +1652,11 @@ mod tests {
         unimplemented!();
     }
 
-    // The eight AAudio entry points this fork added and that `libaaudio_stub` never grew. The
+    // The AAudio entry points this fork added and that `libaaudio_stub` never grew. The
     // host test binary does not link without them: both paths under test reach
     // `open_aaudio_stream`, through `try_reconnect` on the capture side and through the commit
     // vtable on the playback side, even though no test can ever call it -- these streams have no
-    // endpoint. They belong beside the other fourteen in `libaaudio_stub.rs`; they are here
-    // because this change is confined to one file.
+    // endpoint.
     #[no_mangle]
     extern "C" fn AAudioStreamBuilder_setUsage(_builder: *mut AAudioStreamBuilder, _usage: i32) {
         unimplemented!();
@@ -1689,21 +1688,6 @@ mod tests {
 
     #[no_mangle]
     extern "C" fn AAudioStream_getDeviceId(_stream: *mut AAudioStream) -> i32 {
-        unimplemented!();
-    }
-
-    #[no_mangle]
-    extern "C" fn AAudioStream_getFormat(_stream: *mut AAudioStream) -> AaudioFormatT {
-        unimplemented!();
-    }
-
-    #[no_mangle]
-    extern "C" fn AAudioStream_getSampleRate(_stream: *mut AAudioStream) -> i32 {
-        unimplemented!();
-    }
-
-    #[no_mangle]
-    extern "C" fn AAudioStream_getChannelCount(_stream: *mut AAudioStream) -> i32 {
         unimplemented!();
     }
 }
