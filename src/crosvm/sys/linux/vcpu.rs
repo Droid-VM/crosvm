@@ -428,6 +428,24 @@ where
                         error!("failed to handle mmio: {}", e);
                     }
                 }
+                Ok(VcpuExit::UnemulatableMmio {
+                    addr,
+                    attempt,
+                    esr_iss,
+                }) => {
+                    let device_label = mmio_bus.device_label_at(addr);
+                    error!(
+                        "{}",
+                        format_unemulatable_mmio_error(
+                            cpu_id,
+                            addr,
+                            device_label.as_deref(),
+                            attempt,
+                            esr_iss,
+                        )
+                    );
+                    return ExitState::Crash;
+                }
                 Ok(VcpuExit::IoapicEoi { vector }) => {
                     if let Err(e) = irq_chip.broadcast_eoi(vector) {
                         error!(
@@ -687,6 +705,41 @@ pub fn kick_all_vcpus(
 /// `irq_chip` to stop blocking halted VCPUs. The channel message is set first because both the
 /// signal and the irq_chip kick could cause the VCPU thread to continue through the VCPU run
 /// loop.
+/// Formats a diagnostic message when a vCPU exits with an unemulatable MMIO access
+/// (e.g. ARM64 instruction without valid syndrome / ISV=0) or unhandled page fault.
+fn format_unemulatable_mmio_error(
+    cpu_id: usize,
+    addr: u64,
+    device_label: Option<&str>,
+    attempt: Option<i64>,
+    esr_iss: Option<u64>,
+) -> String {
+    let mut detail = String::new();
+    if let Some(code) = attempt {
+        if code < 0 {
+            let err = base::Error::new((-code) as i32);
+            detail.push_str(&format!(" (attempt={}, {})", code, err));
+        } else {
+            detail.push_str(&format!(" (attempt={})", code));
+        }
+    }
+    if let Some(iss) = esr_iss {
+        detail.push_str(&format!(" (esr_iss={:#x})", iss));
+    }
+    match device_label {
+        Some(label) => format!(
+            "vcpu {}: guest accessed MMIO device '{}' at {:#x} with a non-emulatable instruction \
+             (missing ISV / syndrome){}; hypervisor cannot emulate writeback/complex load-store \
+             instructions on MMIO ranges",
+            cpu_id, label, addr, detail
+        ),
+        None => format!(
+            "vcpu {}: unhandled guest page fault at {:#x} (no registered MMIO device){}",
+            cpu_id, addr, detail
+        ),
+    }
+}
+
 pub fn kick_vcpu(
     vcpu_handle: &Option<&(JoinHandle<()>, mpsc::Sender<vm_control::VcpuControl>)>,
     irq_chip: &dyn IrqChip,
@@ -699,4 +752,35 @@ pub fn kick_vcpu(
         let _ = handle.kill(SIGRTMIN() + 0);
     }
     irq_chip.kick_halted_vcpus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_unemulatable_mmio_error;
+
+    #[test]
+    fn unemulatable_mmio_error_names_device_and_address() {
+        let msg = format_unemulatable_mmio_error(0, 0x0400_1234, Some("pflash"), Some(-2), None);
+        assert!(msg.contains("pflash"), "msg={msg}");
+        assert!(msg.contains("0x4001234"), "msg={msg}");
+        assert!(msg.contains("non-emulatable instruction"), "msg={msg}");
+        assert!(msg.contains("ISV"), "msg={msg}");
+    }
+
+    #[test]
+    fn unemulatable_mmio_error_reports_kvm_nisv_esr() {
+        let msg =
+            format_unemulatable_mmio_error(1, 0x0403_ffff, Some("pflash"), None, Some(0x1234));
+        assert!(msg.contains("pflash"), "msg={msg}");
+        assert!(msg.contains("0x403ffff"), "msg={msg}");
+        assert!(msg.contains("esr_iss=0x1234"), "msg={msg}");
+    }
+
+    #[test]
+    fn unemulatable_mmio_error_without_device_still_reports_address() {
+        let msg = format_unemulatable_mmio_error(2, 0xdead_beef, None, Some(-12), None);
+        assert!(msg.contains("0xdeadbeef"), "msg={msg}");
+        assert!(msg.contains("no registered MMIO device"), "msg={msg}");
+        assert!(msg.contains("attempt=-12"), "msg={msg}");
+    }
 }

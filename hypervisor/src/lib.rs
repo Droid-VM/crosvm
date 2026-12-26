@@ -547,6 +547,16 @@ pub enum VcpuExit {
     /// A mmio instruction needs to be emulated.
     /// vcpu handle_mmio should be called to handle the mmio operation
     Mmio,
+    /// Guest accessed an address using an instruction that the hypervisor cannot emulate
+    /// (for example ARM64 data abort without valid syndrome / ISV=0 on Gunyah page fault
+    /// or KVM_EXIT_ARM_NISV), or triggered an unhandled guest page fault.
+    UnemulatableMmio {
+        addr: u64,
+        /// Raw hypervisor attempt/error code when reported (e.g. Gunyah `pf.attempt`).
+        attempt: Option<i64>,
+        /// ARM64 ESR_EL2 ISS bits when reported (e.g. `KVM_EXIT_ARM_NISV`).
+        esr_iss: Option<u64>,
+    },
     IoapicEoi {
         vector: u8,
     },

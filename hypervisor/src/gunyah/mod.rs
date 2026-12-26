@@ -2338,9 +2338,15 @@ impl Vcpu for GunyahVcpu {
                 }
             }
             GH_VCPU_EXIT_PAGE_FAULT => {
+                // SAFETY:
+                // Safe because the exit_reason (which comes from the kernel) told us which
+                // union field to use.
                 let pf = unsafe { &run.__bindgen_anon_1.page_fault };
-                warn!("page fault at {:#x}, attempt: {}", pf.phys_addr, pf.attempt);
-                Err(Error::new(-pf.attempt))
+                Ok(VcpuExit::UnemulatableMmio {
+                    addr: pf.phys_addr,
+                    attempt: Some(i64::from(pf.attempt)),
+                    esr_iss: None,
+                })
             }
             r => {
                 warn!("unknown gh exit reason: {}", r);

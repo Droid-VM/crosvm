@@ -350,9 +350,21 @@ impl KvmVcpu {
     }
 
     #[inline]
-    pub(crate) fn handle_vm_exit_arch(&self, _run: &mut kvm_run) -> Option<VcpuExit> {
-        // No aarch64-specific exits (for now)
-        None
+    pub(crate) fn handle_vm_exit_arch(&self, run: &mut kvm_run) -> Option<VcpuExit> {
+        match run.exit_reason {
+            KVM_EXIT_ARM_NISV => {
+                // SAFETY:
+                // Safe because the exit_reason (which comes from the kernel) told us which
+                // union field to use.
+                let nisv = unsafe { run.__bindgen_anon_1.arm_nisv };
+                Some(VcpuExit::UnemulatableMmio {
+                    addr: nisv.fault_ipa,
+                    attempt: None,
+                    esr_iss: Some(nisv.esr_iss),
+                })
+            }
+            _ => None,
+        }
     }
 
     fn get_reg_list(&self) -> Result<Vec<u64>> {

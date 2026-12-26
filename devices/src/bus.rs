@@ -412,6 +412,16 @@ impl Bus {
         None
     }
 
+    /// Returns the debug label of the device mapped at `addr`, if any.
+    pub fn device_label_at(&self, addr: u64) -> Option<String> {
+        let (_, _, entry) = self.get_device(addr)?;
+        let label = match &entry.device {
+            BusDeviceEntry::OuterSync(dev) => dev.lock().debug_label(),
+            BusDeviceEntry::InnerSync(dev) => dev.debug_label(),
+        };
+        Some(label)
+    }
+
     /// There is no unique ID for device instances. For now we use the Arc pointers to dedup them.
     ///
     /// See virtio-gpu for an example of a single device instance with multiple bus entries.
@@ -1050,5 +1060,22 @@ mod tests {
         assert!(a.overlaps(0x13ff, 0x100));
         assert!(!a.overlaps(0x1400, 0x100));
         assert!(!a.overlaps(0xf00, 0x100));
+    }
+
+    #[test]
+    fn bus_device_label_at() {
+        let bus = Bus::new(BusType::Mmio);
+        let dev = Arc::new(Mutex::new(DummyDevice));
+        bus.insert(dev, 0x0400_0000, 0x0010_0000).unwrap();
+        assert_eq!(
+            bus.device_label_at(0x0400_0000).as_deref(),
+            Some("dummy device")
+        );
+        assert_eq!(
+            bus.device_label_at(0x040f_ffff).as_deref(),
+            Some("dummy device")
+        );
+        assert_eq!(bus.device_label_at(0x03ff_ffff), None);
+        assert_eq!(bus.device_label_at(0x0410_0000), None);
     }
 }
