@@ -2357,6 +2357,10 @@ impl Vcpu for GunyahVcpu {
                 // Safe because the exit_reason (which comes from the kernel) told us which
                 // union field to use.
                 let pf = unsafe { &run.__bindgen_anon_1.page_fault };
+                // A signal came while the kernel looked for the page: run the vCPU again.
+                if matches!(-pf.attempt, libc::EINTR | libc::EAGAIN) {
+                    return Err(Error::new(-pf.attempt));
+                }
                 Ok(VcpuExit::UnemulatableMmio {
                     addr: pf.phys_addr,
                     attempt: Some(i64::from(pf.attempt)),
