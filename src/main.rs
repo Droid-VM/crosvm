@@ -1001,6 +1001,17 @@ fn main() {
             exit_code
         }
     };
+    #[cfg(target_os = "android")]
+    {
+        // exit() would destroy the static objects of the C++ libraries here while threads that
+        // they and the media codecs started still run: now and then one of them faulted, and a VM
+        // that had shut down cleanly was taken for a crashed one. Everything of crosvm's own is
+        // dropped already.
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        // SAFETY: ends the process, touching none of its memory.
+        unsafe { libc::_exit(exit_code) };
+    }
+    #[cfg(not(target_os = "android"))]
     std::process::exit(exit_code);
 }
 
