@@ -300,8 +300,8 @@ fn read_u64_from_file(mut f: &File) -> Result<u64> {
     Ok(u64::from_be_bytes(value))
 }
 
-// Reads from `r` until `buf` is completely filled or the reader reaches its end. Any bytes left
-// unfilled at end-of-stream keep their original value (the caller pre-zeroes the buffer). qcow2
+// Reads from `r` until `buf` is completely filled or the reader reaches its end, and zeroes the
+// rest: a decoder may use the buffer behind what it returns (libzstd copies in whole words). qcow2
 // compressed clusters always decompress to a full cluster, but tolerating a short read keeps this
 // robust against images whose final cluster is not padded.
 fn read_fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<()> {
@@ -314,11 +314,12 @@ fn read_fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+    buf[filled..].fill(0);
     Ok(())
 }
 
-// Decompresses one zstd-compressed qcow2 cluster (via C libzstd) into `out`, leaving any
-// remainder untouched (callers pass a zeroed buffer to get qemu's zero-fill semantics).
+// Decompresses one zstd-compressed qcow2 cluster (via C libzstd) into `out` and zeroes the rest,
+// as qemu does.
 // single_frame() stops at the frame boundary, so the sector-granular padding stored after the
 // compressed frame is never parsed and a short frame simply hits EOF, matching qemu.
 fn decompress_zstd_cluster(compressed: &[u8], out: &mut [u8]) -> std::io::Result<()> {
@@ -326,8 +327,8 @@ fn decompress_zstd_cluster(compressed: &[u8], out: &mut [u8]) -> std::io::Result
     read_fill(&mut decoder.single_frame(), out)
 }
 
-// Decompresses one compressed qcow2 cluster of the given `compression_type` into `out` (which the
-// caller pre-zeroes to get qemu's zero-fill semantics for short frames). This is the pure-CPU core
+// Decompresses one compressed qcow2 cluster of the given `compression_type` into `out`, zeroing
+// what a short frame does not fill, as qemu does. This is the pure-CPU core
 // of decode with no `&self` dependency, so it can run on a worker thread.
 fn decompress_cluster_into(
     compression_type: u8,
@@ -2584,7 +2585,7 @@ mod tests {
 
     #[test]
     fn decompress_zstd_cluster_short_frame_stops_at_frame_end() {
-        // A frame shorter than the cluster must fill only its own bytes and must not try to
+        // A frame shorter than the cluster must be followed by zeros and must not try to
         // parse the junk padding after the frame as a second zstd frame.
         let data = vec![0x5au8; 1000];
         let mut compressed = zstd::stream::encode_all(data.as_slice(), 3).unwrap();
@@ -2592,8 +2593,7 @@ mod tests {
         let mut out = vec![0xffu8; 4096];
         decompress_zstd_cluster(&compressed, &mut out).unwrap();
         assert_eq!(&out[..1000], data.as_slice());
-        // The remainder is left untouched; read_and_decompress_cluster passes a zeroed buffer.
-        assert!(out[1000..].iter().all(|&b| b == 0xff));
+        assert!(out[1000..].iter().all(|&b| b == 0));
     }
 
     #[test]
