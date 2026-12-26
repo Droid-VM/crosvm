@@ -50,6 +50,16 @@ const MADV_POPULATE_WRITE: i32 = 23;
 const MADV_COLLAPSE: i32 = 25;
 const MADV_POPULATE_READ: i32 = 22;
 
+/// Enters pages that exist already into the page tables of a further mapping of the same memory.
+/// Returns whether all of them are there now; errno says why not.
+///
+/// # Safety
+///
+/// `size` bytes at `host_addr` must be a live, writable mapping.
+pub(crate) unsafe fn map_present_pages(host_addr: *mut u8, size: usize) -> bool {
+    libc::madvise(host_addr as *mut libc::c_void, size, MADV_POPULATE_WRITE) == 0
+}
+
 // ── mTHP sizes to enable ────────────────────────────────────────────────────
 
 static MTHP_SIZES: &[&str] = &[

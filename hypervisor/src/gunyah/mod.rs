@@ -799,10 +799,13 @@ impl GunyahVm {
                         );
                     }
                     base::info!(
-                        "GH-SHIM: window gpa={:#x} size={:#x} prepared ({} / {} MB as 2 MiB \
-                         folios); it is shared after GH_VM_START and accepted by the shim",
+                        "GH-SHIM: window gpa={:#x} size={:#x} prepared ({} of {} chunks as 2 MiB \
+                         folios, {} / {} MB in folios of 64 KiB or more); it is shared after \
+                         GH_VM_START and accepted by the shim",
                         region.guest_addr.offset(),
                         full_size,
+                        prep.need_small.len() - small,
+                        prep.need_small.len(),
                         prep.large_page_bytes >> 20,
                         full_size >> 20,
                     );
@@ -1301,6 +1304,18 @@ impl GunyahVm {
                         base::error!("GH-SHIM: cannot map the window to share it: {:?}", e);
                         Error::new(EINVAL)
                     })?;
+                // The pages are there, but not yet in the page tables of this mapping: the pin probe
+                // reads those and would find every sample absent, so it could not tell which pages
+                // the hypervisor cannot keep. Not fatal: the share faults them in by itself.
+                // SAFETY: the mapping was just made with this length.
+                if !unsafe { mthp::map_present_pages(mapping.as_ptr(), mapping.size()) } {
+                    warn!(
+                        "GH-SHIM: cannot map the pages of window {:#x}+{:#x} ahead of the share: {}",
+                        at.offset(),
+                        len,
+                        std::io::Error::last_os_error(),
+                    );
+                }
                 // exec: the payload runs from here.
                 let handle = self.share_blob(at, Box::new(mapping), None, 0, false, true)?;
                 let parcel = abi::ShimParcel {
