@@ -245,6 +245,7 @@ struct Starvation {
     /// dropping what arrives late: a guest owes nothing for the time before it started.
     owed: u64,
     since: Option<Instant>,
+    last_unfed: Option<Instant>,
     parked: bool,
     /// Whether the endpoint wants taking or letting go, to be acted on at the top of the next
     /// period: the buffer in hand borrows the stream for the rest of this one.
@@ -261,6 +262,7 @@ impl Starvation {
             periods: 0,
             owed: 0,
             since: None,
+            last_unfed: None,
             parked: false,
             pending: None,
         }
@@ -294,6 +296,7 @@ impl Starvation {
             warn!("[Card {}] {} stream {}", card_index, direction, why);
             now
         });
+        self.last_unfed = Some(now);
         self.periods += 1;
         if !self.parked && now.duration_since(since) >= Self::PARK_AFTER {
             self.parked = true;
@@ -310,11 +313,26 @@ impl Starvation {
         self.since.is_some()
     }
 
+    /// Time remaining before the next filler period is due at the stream's real-time pace.
+    ///
+    /// On a paced backend (e.g. deep-buffer playback), `next_playback_buffer()` has already slept
+    /// for one `period_dur`, so this returns `Duration::ZERO`. On an unpaced low-latency ring
+    /// (`burst <= period`), `next_playback_buffer()` returns immediately while the ring has free
+    /// slots; pacing filler here prevents a single stall from filling the entire ring with filler
+    /// in microseconds and dropping that many real guest periods once the guest resumes.
+    fn next_filler_wait(&self, period_dur: Duration) -> Duration {
+        let Some(last) = self.last_unfed else {
+            return Duration::ZERO;
+        };
+        period_dur.saturating_sub(Instant::now().saturating_duration_since(last))
+    }
+
     /// The guest queued something.
     fn fed(&mut self, card_index: usize, direction: &str) {
         let Some(since) = self.since.take() else {
             return;
         };
+        self.last_unfed = None;
         warn!(
             "[Card {}] {} stream resumed after {:?} with nothing queued ({} periods)",
             card_index,
@@ -344,16 +362,25 @@ const LATE_GRACE_PERIODS: u32 = 3;
 async fn next_guest_period(
     ex: &Executor,
     desc_receiver: &mut mpsc::UnboundedReceiver<DescriptorChain>,
-    starving: bool,
+    starvation: &Starvation,
     period_dur: Duration,
 ) -> Option<Option<DescriptorChain>> {
     if let Ok(next) = desc_receiver.try_next() {
         return Some(next);
     }
-    if starving || period_dur.is_zero() {
+    if period_dur.is_zero() {
         return None;
     }
-    let late = TimerAsync::sleep(ex, period_dur * LATE_GRACE_PERIODS).fuse();
+    let wait = if starvation.starving() {
+        let pace = starvation.next_filler_wait(period_dur);
+        if pace.is_zero() {
+            return None;
+        }
+        pace
+    } else {
+        period_dur * LATE_GRACE_PERIODS
+    };
+    let late = TimerAsync::sleep(ex, wait).fuse();
     let next = desc_receiver.next().fuse();
     pin_mut!(late, next);
     select! {
@@ -605,7 +632,7 @@ async fn pcm_worker_loop(
                     starvation.paused(card_index, "playback");
                     write_data(dst_buf, None, buffer_writer, concealer).await?;
                 }
-                WorkerStatus::Running => match next_guest_period(&ex, desc_receiver, starvation.starving(), period_dur).await {
+                WorkerStatus::Running => match next_guest_period(&ex, desc_receiver, &starvation, period_dur).await {
                     None => {
                         starvation.starved(card_index, "playback");
                         write_data(dst_buf, None, buffer_writer, concealer).await?;
@@ -1250,6 +1277,23 @@ mod tests {
         starvation.fed(0, "playback");
         assert_eq!((starvation.periods, starvation.owed), (0, 0));
         assert!(!starvation.starving());
+    }
+
+    #[test]
+    fn starving_filler_paces_to_period_duration() {
+        let mut starvation = Starvation::new();
+        let period = Duration::from_millis(50);
+        assert_eq!(starvation.next_filler_wait(period), Duration::ZERO);
+
+        starvation.starved(0, "playback");
+        let wait = starvation.next_filler_wait(period);
+        assert!(wait > Duration::ZERO && wait <= period);
+
+        starvation.last_unfed = Some(Instant::now() - period);
+        assert_eq!(starvation.next_filler_wait(period), Duration::ZERO);
+
+        starvation.fed(0, "playback");
+        assert_eq!(starvation.next_filler_wait(period), Duration::ZERO);
     }
 
     #[test]
