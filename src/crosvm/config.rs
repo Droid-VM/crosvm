@@ -30,6 +30,7 @@ use devices::virtio::block::DiskOption;
 use devices::virtio::device_constants::video::VideoDeviceConfig;
 #[cfg(feature = "gpu")]
 use devices::virtio::gpu::GpuParameters;
+use devices::virtio::scsi::ScsiDeviceType;
 use devices::virtio::scsi::ScsiOption;
 #[cfg(feature = "audio")]
 use devices::virtio::snd::parameters::Parameters as SndParameters;
@@ -429,6 +430,34 @@ impl WebrtcConfig {
     /// See `VncConfig::wants_input_devices`.
     pub fn wants_input_devices(&self) -> bool {
         !self.view_only
+    }
+}
+
+fn default_usb_cdrom_lock() -> bool {
+    true
+}
+
+/// The disc in one of the emulated USB optical drives (`--usb-cdrom`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, FromKeyValues)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UsbCdromOption {
+    pub path: PathBuf,
+    #[serde(default = "default_usb_cdrom_lock")]
+    pub lock: bool,
+}
+
+/// As the SCSI drive it is, whichever way its commands come: over USB, or over virtio in a VM that
+/// cannot have USB.
+impl From<UsbCdromOption> for ScsiOption {
+    fn from(option: UsbCdromOption) -> Self {
+        ScsiOption {
+            path: option.path,
+            read_only: true,
+            lock: option.lock,
+            block_size: 512,
+            type_: ScsiDeviceType::Cdrom,
+            root: false,
+        }
     }
 }
 
@@ -1545,6 +1574,11 @@ pub struct Config {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub unmap_guest_memory_on_fork: bool,
     pub usb: bool,
+    /// The discs in the emulated USB optical drives (`--usb-cdrom`).
+    pub usb_cdroms: Vec<ScsiOption>,
+    /// The VM's keyboards and mice are one emulated USB keyboard and mouse, not virtio input
+    /// devices (`--usb-input`).
+    pub usb_input: bool,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[cfg(feature = "media")]
     pub v4l2_proxy: Vec<PathBuf>,
@@ -1814,6 +1848,8 @@ impl Default for Config {
             #[cfg(any(target_os = "android", target_os = "linux"))]
             unmap_guest_memory_on_fork: false,
             usb: true,
+            usb_cdroms: Vec::new(),
+            usb_input: false,
             vcpu_affinity: None,
             vcpu_cgroup_path: None,
             vcpu_count: None,
@@ -2454,6 +2490,42 @@ mod tests {
     #[cfg(any(feature = "vnc", feature = "android_display", feature = "kms_display"))]
     fn config_from_args_result(args: &[&str]) -> std::result::Result<Config, String> {
         Config::try_from(crate::crosvm::cmdline::RunCommand::from_args(&[], args).unwrap())
+    }
+
+    #[cfg(feature = "usb")]
+    #[test]
+    fn usb_cdroms_are_read_only_and_need_the_controller() {
+        let discs = [
+            "--usb-cdrom",
+            "/a.iso",
+            "--usb-cdrom",
+            "path=/b.iso,lock=false",
+        ];
+        let cfg = config_from_args(&[&discs[..], &["/dev/null"]].concat());
+        let discs_of = |options: &[ScsiOption]| {
+            options
+                .iter()
+                .map(|o| (o.path.clone(), o.read_only, o.lock, o.type_))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![
+            (PathBuf::from("/a.iso"), true, true, ScsiDeviceType::Cdrom),
+            (PathBuf::from("/b.iso"), true, false, ScsiDeviceType::Cdrom),
+        ];
+        assert_eq!(discs_of(&cfg.usb_cdroms), expected);
+        assert!(cfg.scsis.is_empty());
+
+        let without = config_from_args_result(&[&discs[..], &["--no-usb", "/dev/null"]].concat());
+        assert!(without.is_err_and(|e| e.contains("usb-cdrom")));
+
+        // A protected VM without a pool has no USB: virtio drives are what it gets instead.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let protected = ["--protected-vm", "--swiotlb", "0", "/dev/null"];
+            let cfg = config_from_args(&[&discs[..], &protected].concat());
+            assert!(!cfg.usb && cfg.usb_cdroms.is_empty());
+            assert_eq!(discs_of(&cfg.scsis), expected);
+        }
     }
 
     /// A `--simplefb` that parses; the geometry is never used by these tests, only its presence.

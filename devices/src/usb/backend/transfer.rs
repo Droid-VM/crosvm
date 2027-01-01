@@ -7,6 +7,7 @@ use usb_util::TransferBuffer;
 use usb_util::TransferStatus;
 use usb_util::UsbRequestSetup;
 
+use crate::usb::backend::emulated_transfer::EmulatedTransfer;
 use crate::usb::backend::endpoint::ControlEndpointState;
 use crate::usb::backend::error::Result;
 use crate::usb::backend::fido_backend::transfer::FidoTransfer;
@@ -34,6 +35,8 @@ impl BackendTransferHandle {
 pub enum BackendTransferType {
     HostDevice(Transfer),
     FidoDevice(FidoTransfer),
+    /// Of any device crosvm emulates.
+    Emulated(EmulatedTransfer),
     UvcDevice(UvcTransfer),
     VirtualDevice(VirtualTransfer),
 }
@@ -64,6 +67,7 @@ impl BackendTransfer for BackendTransferType {
         match self {
             BackendTransferType::HostDevice(transfer) => BackendTransfer::status(transfer),
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::status(transfer),
+            BackendTransferType::Emulated(transfer) => BackendTransfer::status(transfer),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::status(transfer),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::status(transfer),
         }
@@ -73,6 +77,7 @@ impl BackendTransfer for BackendTransferType {
         match self {
             BackendTransferType::HostDevice(transfer) => BackendTransfer::actual_length(transfer),
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::actual_length(transfer),
+            BackendTransferType::Emulated(transfer) => BackendTransfer::actual_length(transfer),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::actual_length(transfer),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::actual_length(transfer),
         }
@@ -82,6 +87,7 @@ impl BackendTransfer for BackendTransferType {
         match self {
             BackendTransferType::HostDevice(transfer) => BackendTransfer::buffer(transfer),
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::buffer(transfer),
+            BackendTransferType::Emulated(transfer) => BackendTransfer::buffer(transfer),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::buffer(transfer),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::buffer(transfer),
         }
@@ -91,6 +97,7 @@ impl BackendTransfer for BackendTransferType {
         match self {
             BackendTransferType::HostDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
             BackendTransferType::FidoDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
+            BackendTransferType::Emulated(transfer) => BackendTransfer::iso_packet(transfer, i),
             BackendTransferType::UvcDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
             BackendTransferType::VirtualDevice(transfer) => BackendTransfer::iso_packet(transfer, i),
         }
@@ -104,6 +111,7 @@ impl BackendTransfer for BackendTransferType {
             BackendTransferType::FidoDevice(transfer) => {
                 BackendTransfer::set_callback(transfer, cb)
             }
+            BackendTransferType::Emulated(transfer) => BackendTransfer::set_callback(transfer, cb),
             BackendTransferType::UvcDevice(transfer) => {
                 BackendTransfer::set_callback(transfer, cb)
             }

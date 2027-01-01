@@ -37,6 +37,8 @@ pub enum Error {
     CreateHostUsbDevice(UsbUtilError),
     #[error("failed to create libusb context: {0}")]
     CreateLibUsbContext(UsbUtilError),
+    #[error("failed to create usb storage device: {0:#}")]
+    CreateStorageDevice(anyhow::Error),
     #[error("failed to create transfer: {0}")]
     CreateTransfer(UsbUtilError),
     #[error("failed to create USB request setup: {0}")]
@@ -84,6 +86,8 @@ pub enum Error {
     SetupControlTube(TubeError),
     #[error("failed to start async job queue: {0}")]
     StartAsyncJobQueue(UtilsError),
+    #[error("{0} discs are more than a USB storage device has drives for")]
+    TooManyDiscs(usize),
     #[error("xhci transfer completed: {0}")]
     TransferComplete(XhciTransferError),
     #[error("failed to cancel transfer: {0}")]

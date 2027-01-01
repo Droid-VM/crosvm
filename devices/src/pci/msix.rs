@@ -203,43 +203,47 @@ impl MsixConfig {
 
     /// Write to the MSI-X Capability Structure.
     /// Only the top 2 bits in Message Control Word are writable.
+    ///
+    /// The word can be written by itself, or in one dword with the capability id and pointer before
+    /// it, which are read-only: that is how the PCI driver of Windows PE turns MSI-X on. Either way
+    /// the two bits are in the last byte of the dword.
     pub fn write_msix_capability(&mut self, offset: u64, data: &[u8]) -> MsixStatus {
-        if offset == 2 && data.len() == 2 {
-            let reg = u16::from_le_bytes([data[0], data[1]]);
-            let old_masked = self.masked;
-            let old_enabled = self.enabled;
+        let control = 3u64
+            .checked_sub(offset)
+            .and_then(|index| data.get(index as usize));
+        let Some(control) = control else {
+            return MsixStatus::NothingToDo;
+        };
+        let reg = u16::from(*control) << 8;
+        let old_masked = self.masked;
+        let old_enabled = self.enabled;
 
-            self.masked = (reg & FUNCTION_MASK_BIT) == FUNCTION_MASK_BIT;
-            self.enabled = (reg & MSIX_ENABLE_BIT) == MSIX_ENABLE_BIT;
+        self.masked = (reg & FUNCTION_MASK_BIT) == FUNCTION_MASK_BIT;
+        self.enabled = (reg & MSIX_ENABLE_BIT) == MSIX_ENABLE_BIT;
 
-            if !old_enabled && self.enabled {
-                if let Err(e) = self.msix_enable_all() {
-                    error!("failed to enable MSI-X: {}", e);
-                    self.enabled = false;
-                }
+        if !old_enabled && self.enabled {
+            if let Err(e) = self.msix_enable_all() {
+                error!("failed to enable MSI-X: {}", e);
+                self.enabled = false;
             }
-
-            // If the Function Mask bit was set, and has just been cleared, it's
-            // important to go through the entire PBA to check if there was any
-            // pending MSI-X message to inject, given that the vector is not
-            // masked.
-            if old_masked && !self.masked {
-                for (index, entry) in self.table_entries.clone().iter().enumerate() {
-                    if !entry.masked() && self.get_pba_bit(index as u16) == 1 {
-                        self.inject_msix_and_clear_pba(index);
-                    }
-                }
-                return MsixStatus::Changed;
-            } else if !old_masked && self.masked {
-                return MsixStatus::Changed;
-            }
-        } else {
-            error!(
-                "invalid write to MSI-X Capability Structure offset {:x}",
-                offset
-            );
         }
-        MsixStatus::NothingToDo
+
+        // If the Function Mask bit was set, and has just been cleared, it's
+        // important to go through the entire PBA to check if there was any
+        // pending MSI-X message to inject, given that the vector is not
+        // masked.
+        if old_masked && !self.masked {
+            for (index, entry) in self.table_entries.clone().iter().enumerate() {
+                if !entry.masked() && self.get_pba_bit(index as u16) == 1 {
+                    self.inject_msix_and_clear_pba(index);
+                }
+            }
+            MsixStatus::Changed
+        } else if !old_masked && self.masked {
+            MsixStatus::Changed
+        } else {
+            MsixStatus::NothingToDo
+        }
     }
 
     /// Create a snapshot of the current MsixConfig struct for use in
@@ -382,7 +386,11 @@ impl MsixConfig {
             VmIrqResponse::Err(e) => return Err(MsixError::AddMsiRoute(e)),
             // The vector now signals the line the message names (Gunyah MBI SPIs).
             VmIrqResponse::MsiRouteEvent { event } => {
-                if let Some(irq) = self.irq_vec.get_mut(index as usize).and_then(Option::as_mut) {
+                if let Some(irq) = self
+                    .irq_vec
+                    .get_mut(index as usize)
+                    .and_then(Option::as_mut)
+                {
                     irq.irqfd = event;
                 }
             }
@@ -921,6 +929,33 @@ mod tests {
     #[track_caller]
     fn send_ok(t: &Tube) {
         t.send(&VmIrqResponse::Ok).unwrap();
+    }
+
+    /// The enable and mask bits, however wide the write that carries them is.
+    #[test]
+    fn control_word_is_written_alone_or_with_the_capability_header() {
+        let (irqchip_tube, msix_config_tube) = Tube::pair().unwrap();
+        let mut cfg = MsixConfig::new(1, msix_config_tube, 0, "test_device".to_owned());
+        // Enabling a vector that has no message yet asks the irqchip for nothing.
+        drop(irqchip_tube);
+
+        cfg.write_msix_capability(2, &0x8000u16.to_le_bytes());
+        assert!(cfg.enabled() && !cfg.masked());
+        cfg.write_msix_capability(2, &0u16.to_le_bytes());
+        assert!(!cfg.enabled());
+
+        // As the whole dword, with the id and the pointer to the next capability.
+        cfg.write_msix_capability(0, &0xc000_a011u32.to_le_bytes());
+        assert!(cfg.enabled() && cfg.masked());
+        cfg.write_msix_capability(0, &0x8000_a011u32.to_le_bytes());
+        assert!(cfg.enabled() && !cfg.masked());
+
+        // The byte the bits are in, and the read-only ones without it.
+        cfg.write_msix_capability(3, &[0]);
+        assert!(!cfg.enabled());
+        cfg.write_msix_capability(0, &0xffffu16.to_le_bytes());
+        cfg.write_msix_capability(2, &[0xff]);
+        assert!(!cfg.enabled() && !cfg.masked());
     }
 
     /// Tests a cold restore where there are no existing vectors at the time
