@@ -116,7 +116,7 @@ pub enum MsixError {
 
 type MsixResult<T> = std::result::Result<T, MsixError>;
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MsixStatus {
     Changed,
     EntryChanged(usize),
@@ -204,40 +204,50 @@ impl MsixConfig {
     /// Write to the MSI-X Capability Structure.
     /// Only the top 2 bits in Message Control Word are writable.
     pub fn write_msix_capability(&mut self, offset: u64, data: &[u8]) -> MsixStatus {
-        if offset == 2 && data.len() == 2 {
-            let reg = u16::from_le_bytes([data[0], data[1]]);
-            let old_masked = self.masked;
-            let old_enabled = self.enabled;
+        let reg = match (offset, data.len()) {
+            (2, 2) => u16::from_le_bytes([data[0], data[1]]),
+            // PCIe guests (including Windows ARM64 pci.sys) may perform a 32-bit
+            // DWORD write at capability offset 0. Bytes 0..2 (Capability ID and
+            // Next Pointer) are read-only; bytes 2..4 are Message Control.
+            (0, 4) => u16::from_le_bytes([data[2], data[3]]),
+            // The writable Enable and Function Mask bits both live in byte 3.
+            (3, 1) => u16::from_le_bytes([0, data[0]]),
+            _ => {
+                error!(
+                    "invalid write to MSI-X Capability Structure offset {:x} len {}",
+                    offset,
+                    data.len()
+                );
+                return MsixStatus::NothingToDo;
+            }
+        };
 
-            self.masked = (reg & FUNCTION_MASK_BIT) == FUNCTION_MASK_BIT;
-            self.enabled = (reg & MSIX_ENABLE_BIT) == MSIX_ENABLE_BIT;
+        let old_masked = self.masked;
+        let old_enabled = self.enabled;
 
-            if !old_enabled && self.enabled {
-                if let Err(e) = self.msix_enable_all() {
-                    error!("failed to enable MSI-X: {}", e);
-                    self.enabled = false;
+        self.masked = (reg & FUNCTION_MASK_BIT) == FUNCTION_MASK_BIT;
+        self.enabled = (reg & MSIX_ENABLE_BIT) == MSIX_ENABLE_BIT;
+
+        if !old_enabled && self.enabled {
+            if let Err(e) = self.msix_enable_all() {
+                error!("failed to enable MSI-X: {}", e);
+                self.enabled = false;
+            }
+        }
+
+        // If the Function Mask bit was set, and has just been cleared, it's
+        // important to go through the entire PBA to check if there was any
+        // pending MSI-X message to inject, given that the vector is not
+        // masked.
+        if old_masked && !self.masked {
+            for (index, entry) in self.table_entries.clone().iter().enumerate() {
+                if !entry.masked() && self.get_pba_bit(index as u16) == 1 {
+                    self.inject_msix_and_clear_pba(index);
                 }
             }
-
-            // If the Function Mask bit was set, and has just been cleared, it's
-            // important to go through the entire PBA to check if there was any
-            // pending MSI-X message to inject, given that the vector is not
-            // masked.
-            if old_masked && !self.masked {
-                for (index, entry) in self.table_entries.clone().iter().enumerate() {
-                    if !entry.masked() && self.get_pba_bit(index as u16) == 1 {
-                        self.inject_msix_and_clear_pba(index);
-                    }
-                }
-                return MsixStatus::Changed;
-            } else if !old_masked && self.masked {
-                return MsixStatus::Changed;
-            }
-        } else {
-            error!(
-                "invalid write to MSI-X Capability Structure offset {:x}",
-                offset
-            );
+            return MsixStatus::Changed;
+        } else if !old_masked && self.masked {
+            return MsixStatus::Changed;
         }
         MsixStatus::NothingToDo
     }
@@ -1054,5 +1064,37 @@ mod tests {
 
         assert_eq!(cfg.pci_id, 0);
         assert_eq!(cfg.device_name, "test_device");
+    }
+
+    #[test]
+    fn write_msix_capability_accepts_dword_and_byte_writes() {
+        let (_irqchip_tube, msix_config_tube) = Tube::pair().unwrap();
+        let mut cfg = MsixConfig::new(2, msix_config_tube, 0, "test_device".to_owned());
+
+        // 32-bit DWORD write at offset 0: lower 16 bits are read-only CapID/NextPtr,
+        // upper 16 bits are Message Control (Enable + Function Mask).
+        let dword = ((MSIX_ENABLE_BIT | FUNCTION_MASK_BIT) as u32) << 16 | 0x0011;
+        assert_eq!(
+            cfg.write_msix_capability(0, &dword.to_le_bytes()),
+            MsixStatus::Changed
+        );
+        assert!(cfg.enabled());
+        assert!(cfg.masked());
+
+        // 8-bit write at offset 3 clearing Function Mask while keeping Enable.
+        assert_eq!(
+            cfg.write_msix_capability(3, &[(MSIX_ENABLE_BIT >> 8) as u8]),
+            MsixStatus::Changed
+        );
+        assert!(cfg.enabled());
+        assert!(!cfg.masked());
+
+        // 32-bit DWORD write at offset 0 disabling MSI-X.
+        assert_eq!(
+            cfg.write_msix_capability(0, &0x0011u32.to_le_bytes()),
+            MsixStatus::NothingToDo
+        );
+        assert!(!cfg.enabled());
+        assert!(!cfg.masked());
     }
 }

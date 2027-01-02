@@ -118,10 +118,14 @@ impl MsiConfig {
         let old_address = self.address;
         let old_data = self.data;
 
-        // write msi ctl
-        if len == 2 && offset == PCI_MSI_FLAGS {
+        // write msi ctl (16-bit write at PCI_MSI_FLAGS or 32-bit DWORD write at offset 0)
+        if (len == 2 && offset == PCI_MSI_FLAGS) || (len == 4 && offset == 0) {
             let was_enabled = self.is_msi_enabled();
-            let value: [u8; 2] = [data[0], data[1]];
+            let value: [u8; 2] = if len == 4 {
+                [data[2], data[3]]
+            } else {
+                [data[0], data[1]]
+            };
             self.ctrl = u16::from_le_bytes(value);
             let is_enabled = self.is_msi_enabled();
             if !was_enabled && is_enabled {
